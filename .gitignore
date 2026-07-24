@@ -1,3 +1,7 @@
 /target
 **/*.rs.bk
 # Cargo.lock IS committed (this is a binary crate).
+
+# Python build artifacts (this is a Rust crate; no committed Python)
+__pycache__/
+*.pyc
