@@ -1,9 +1,6 @@
-//! `status` — the honest per-volume advisor.
-//!
-//! It tells you the TRUTH about whether deleted data on a volume is actually protected: the media type,
-//! whether the volume is full-disk-encrypted (the real SSD foundation), and whether TRIM is on — then it
-//! advises. On an SSD, overwriting is futile; encryption is what protects deleted-file residue, so the
-//! most useful thing the tool can do is point you at it.
+//! Report the volume's media type, encryption coverage and TRIM status.
+//! On an SSD, a file overwrite can leave the original data in flash.
+//! That makes the volume's encryption status relevant even after deletion.
 use crate::detect::{probe, Media};
 use std::path::Path;
 use std::process::Command;

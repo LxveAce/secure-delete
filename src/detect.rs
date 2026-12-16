@@ -1,5 +1,5 @@
-//! Read-only media (HDD vs SSD) + filesystem detection, so the tool can pick the right SSD-aware strategy.
-//! Shells out (no native FFI) to stay toolchain-light. Unknown -> the most conservative handling.
+//! Read the media type and filesystem through system tools to avoid native bindings.
+//! If the drive type is unknown, callers take the conservative path.
 use std::path::Path;
 use std::process::Command;
 
