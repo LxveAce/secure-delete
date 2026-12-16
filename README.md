@@ -7,7 +7,7 @@ Deleted files can leave data on disk. Secure Delete shows which methods your dri
 
 [Cyber Controller](https://cybercontroller.org) · [LxveLabs](https://lxvelabs.com) · [Discord](https://discord.gg/lxvelabs)
 
-LxveAce and LxveLabs built Secure Delete for the same kinds of jobs as `shred`, `sdelete`, BleachBit, and VeraCrypt. Use it only on data you own or have permission to wipe. What it can guarantee depends on the drive.
+Secure Delete is a file wiper from LxveAce at LxveLabs. It covers some of the same jobs as `shred`, `sdelete`, BleachBit and VeraCrypt. Use it only on data you own or have permission to wipe. What it can guarantee depends on the drive.
 
 > [!WARNING]
 > This permanently erases data. It defaults to safe: `overwrite` does nothing without `--execute` and a matching `--confirm`, and it refuses symlinks and directories. Keys stay in zeroized memory and never touch the disk in the clear. Use it on your own data. See [SAFETY.md](SAFETY.md).
@@ -25,13 +25,13 @@ including bank details, IDs and documents the sellers thought they'd deleted.
 
 On a spinning hard drive, overwriting a file's bytes really does destroy them. One pass is enough; the old 7-pass and 35-pass rituals are myths on modern hardware.
 
-SSDs are where it breaks down. The controller writes your "overwrite" to a fresh cell and leaves the original sitting in flash the OS can't even address. A UC San Diego study recovered anywhere from 4% to 75% of data after a full-drive overwrite attempt. So on an SSD, overwriting one file is best-effort at best, and any tool that calls the result "unrecoverable" is lying to you.
+An SSD can put new data in a different cell and leave the original in flash the operating system can’t reach. A UC San Diego study recovered 4% to 75% of the data after attempts to overwrite entire drives. Overwriting a single file on an SSD is best effort. No tool can promise that the original is unrecoverable.
 
 ## Quiet mode and vault mode
 
 **Quiet mode** is the default. You install it once, it runs one deep free-space clean, and then it sits in the background and cleans free space on a schedule. Anything you delete the normal way gets its leftover data overwritten (on an HDD) or handed back to the drive with TRIM (on an SSD) a little later, with no effort from you. No delete hooks, no kernel driver. It just runs.
 
-**Vault mode** is for the files you want a real guarantee on. Each one is encrypted with its own key as it goes in. To shred it, the tool destroys the key and re-keys the vault, so the ciphertext left behind in flash is just noise. That's cryptographic erase (NIST SP 800-88r2), the same thing that wipes an iPhone in seconds. A software vault leaves one small gap: an old wrapped key could linger in unaddressable flash, and someone could recover a shredded file only if they had that exact NAND slot *and* your passphrase. Bind the vault to your TPM with `init --tpm` and even that gap closes. Destroy the TPM key and a shredded file can't be opened again, not even by someone holding a full image of the flash and the passphrase.
+**Vault mode** encrypts each file with its own key. Cryptographic erase (NIST SP 800-88r2) depends on whether a usable copy of that key survives. An SSD can retain an older wrapped key even after the vault changes keys. Someone who recovers that copy and knows the passphrase may be able to read the file. A TPM adds protection, but the guarantee depends on the platform.
 
 ## What it can and can't guarantee
 
@@ -39,7 +39,7 @@ The tool never prints a bare "unrecoverable." What you actually get depends on t
 
 - **HDD.** Overwrite works. One pass and that file's blocks are gone.
 - **SSD.** Overwriting can't reliably reach the flash, and it wears the drive for nothing, so quiet mode issues TRIM instead. TRIM drops the data from the drive's host-visible read path, but the physical erase happens whenever the controller gets around to it, so it isn't a verified wipe. The thing that actually protects deleted data on an SSD is full-disk encryption, because then the leftover bytes are already ciphertext. Run `secure-delete status` and it tells you whether your drive is encrypted and TRIM is on, and what to turn on if not.
-- **Vault (crypto-erase).** A per-file guarantee that holds even on an SSD, with two conditions: the data went in encrypted (nothing plaintext to recover), and the key never leaked (no copy paged out to swap or hibernation). A software vault leaves the small gap above; a TPM vault closes it. On Windows the TPM key is a wrapped blob kept on disk that only this machine's TPM can use, so deleting it is strong, but it's defense in depth rather than a wipe inside the chip. On Linux the key stays inside the TPM itself and gets evicted, which is a true in-hardware erase.
+- **Vault (crypto-erase).** Protection depends on the file entering the vault encrypted and the key staying private. Plaintext copies or keys in swap or hibernation files can defeat it. Windows keeps a wrapped key on disk that only the original TPM can use. Removing that file gives no guarantee of erasure inside the chip. On Linux the key stays in the TPM and eviction takes place inside the chip.
 - **Whole drive.** For disposal, the drive's own hardware secure-erase (NVMe or ATA Sanitize) is the real wipe. Run `secure-delete sanitize <path>` and it works out your drive and interface and prints the exact command, with the caveats. It runs nothing itself; you run the command after reading it.
 
 ## Coverage by drive type

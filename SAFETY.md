@@ -11,7 +11,7 @@ Secure Delete can permanently destroy data. Check the limits for your drive and 
   - macOS Secure Enclave is designed but not built.
 
   A tampered header can't quietly downgrade a TPM vault to software, because the master seal binds the root descriptor as AEAD associated data. A one-time recovery code is minted by default (skip it with `--i-understand-total-loss`) and survives TPM loss. Guard that code like the data itself: the code, the vault folder, and the passphrase together reopen the vault.
-- A TPM vault is tied to one machine. A copy of the vault folder alone won't let you recover the files.
+- A TPM vault is tied to one machine. **Copying the vault folder is not a backup.**
   If you clear the TPM, reset the firmware or replace the hardware, you'll need the recovery code.
   `vault-status` reports whether the key is reachable, the key is gone or the TPM is unreachable.
   It never labels the vault "unrecoverable" without qualification.
@@ -25,7 +25,7 @@ Secure Delete can permanently destroy data. Check the limits for your drive and 
 - Detection is read-only. It reads `/sys`, `findmnt`/`lsblk`, or `Get-*` cmdlets, and never writes to the target.
 
 ## Safety fixes (2026-07-20)
-The following fixes address findings from an adversarial review. Tests cover each fix.
+These fixes came out of a security review. Tests cover each fix.
 - The protected-root check treated `/` as an ancestor, which refused every file on Linux; that's gone, and it now also refuses files sitting directly in a volume or drive root (like `C:\bootmgr`). `SystemRoot` falls back to `C:\Windows`.
 - Free-space wipe refuses the system or boot volume unless you pass `--allow-system-volume`, always keeps a margin of at least max(1 GiB, 10% of the volume), writes one growable fill file, verifies it cleaned up, and warns loudly if anything is left over.
 - Per-file overwrite opens a validated descriptor with `O_NOFOLLOW` and re-checks it's a regular file, which closes the check-then-open race (TOCTOU).
