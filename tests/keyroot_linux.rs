@@ -1,5 +1,4 @@
-//! Linux TPM tests via `tpm2-tools`. They SKIP (do not fail) when no TPM2 is reachable; in CI they run
-//! against an emulated software TPM (swtpm), so the Linux hardware root is genuinely exercised.
+//! Linux tests use tpm2-tools. CI supplies an emulated TPM through swtpm.
 #![cfg(target_os = "linux")]
 use secure_delete::keyroot::{KeyRoot, KeyRootError, LinuxTpm2Root, RootCtx};
 use secure_delete::Vault;
@@ -7,8 +6,7 @@ use std::fs;
 
 const PW: &[u8] = b"linux hardware passphrase";
 
-/// Proceed if a TPM is reachable. Normally SKIP when absent — but if `SD_REQUIRE_TPM=1` (set in CI, where
-/// an emulated TPM must be present), a missing TPM is a hard FAILURE so a broken setup can't hide behind a skip.
+/// A missing TPM skips local tests. CI sets `SD_REQUIRE_TPM=1` so a broken emulator fails the run.
 fn have_tpm() -> bool {
     if LinuxTpm2Root::probe() {
         return true;

@@ -1,6 +1,6 @@
 # Secure Delete
 
-Deleting a file can leave its contents on disk. Secure Delete explains which erasure methods your drive supports and where recovery may still be possible.
+Deleted files can leave data on disk. Secure Delete shows which methods your drive supports and where copies might remain.
 
 [![License: MIT](https://img.shields.io/github/license/LxveAce/secure-delete)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/LxveAce/secure-delete?style=social)](https://github.com/LxveAce/secure-delete/stargazers)
@@ -14,7 +14,12 @@ LxveAce and LxveLabs built Secure Delete for the same kinds of jobs as `shred`, 
 
 ## What happens when you delete a file
 
-Deleting a file, or emptying the trash, only unlinks it. The OS forgets where the file lives and marks the space free, but the bytes sit on the disk until something else happens to write over them. That's why recovery tools pull "deleted" files off drives every day. A 2025 survey of second-hand drives found about 42% still carried recoverable personal data: bank details, IDs, documents the seller assumed were long gone.
+When you delete a file or empty the trash, the operating system removes the link to
+the file and marks the space as free. The bytes can stay on disk until something else
+overwrites them. That's how recovery tools find deleted files.
+
+A 2025 survey found recoverable personal data on about 42% of second-hand drives,
+including bank details, IDs and documents the sellers thought they'd deleted.
 
 ## Overwriting isn't enough on an SSD
 
@@ -22,9 +27,7 @@ On a spinning hard drive, overwriting a file's bytes really does destroy them. O
 
 SSDs are where it breaks down. The controller writes your "overwrite" to a fresh cell and leaves the original sitting in flash the OS can't even address. A UC San Diego study recovered anywhere from 4% to 75% of data after a full-drive overwrite attempt. So on an SSD, overwriting one file is best-effort at best, and any tool that calls the result "unrecoverable" is lying to you.
 
-## What it does
-
-Two modes.
+## Quiet mode and vault mode
 
 **Quiet mode** is the default. You install it once, it runs one deep free-space clean, and then it sits in the background and cleans free space on a schedule. Anything you delete the normal way gets its leftover data overwritten (on an HDD) or handed back to the drive with TRIM (on an SSD) a little later, with no effort from you. No delete hooks, no kernel driver. It just runs.
 
@@ -58,7 +61,8 @@ Default is one pass. Multi-pass Gutmann and DoD schemes are obsolete on modern d
 - **TPM-backed vault.** `init --tpm` ties the vault to this machine's TPM, so opening it needs both the hardware and the passphrase. `hardware-shred` rotates the TPM key, which kills any stale wrapped key in flash for good. If the TPM ever dies you reopen with a one-time recovery code (`recover`), and `vault-status` tells you whether the hardware key is still there. Works on Windows (Platform Crypto Provider, no admin) and Linux (tpm2-tools, verified in CI against an emulated TPM). macOS Secure Enclave is designed but not built yet.
 - **`overwrite`** wipes a single file in place, real on an HDD and best-effort on an SSD, behind a confirmation gate.
 - **`sanitize`** is the disposal helper: it detects the drive behind a path and prints its hardware secure-erase command (`nvme sanitize` or the `hdparm` sequence), with caveats. Advisory, runs nothing.
-- Written in Rust. Keys are held in zeroized buffers, the crypto is RustCrypto (AES-256-GCM, Argon2id, HKDF), and it builds to one self-contained binary.
+- The Rust build produces one self-contained binary. It holds keys in zeroized buffers.
+  Thanks to the RustCrypto maintainers for AES-256-GCM, Argon2id and HKDF.
 
 The original v0.1 (Python, tagged [`v0.1.0`](https://github.com/LxveAce/secure-delete/tree/v0.1.0)) still holds the media/filesystem detection and the advisory whole-drive sanitize command, which are being ported over.
 
@@ -101,7 +105,8 @@ secure-delete uninstall C:\                          # stop it (already-cleaned 
 ```
 On Windows this adds a per-user login entry under `HKCU\…\Run` that starts the background `service` with no visible window and no admin. On Linux it writes a systemd user service and timer and enables the timer. On a headless box with no user session it still writes the units and prints the two commands to finish by hand.
 
-## Roadmap
+## Version history and plans
+
 - **v0.1 (Python).** Per-file overwrite, guards, media/FS detection, free-space wipe, advisory sanitize. Tagged `v0.1.0`.
 - **v0.2 (Rust).** The `status` advisor, media-aware quiet clean (overwrite on HDD, TRIM on SSD), the crypto-erase vault (`init`/`add`/`list`/`open`/`shred`), per-file overwrite.
 - **v0.2.3.** Whole-vault `rekey` (a passphrase change re-keys everything), the software way to close the SSD residue.
@@ -110,12 +115,14 @@ On Windows this adds a per-user login entry under `HKCU\…\Run` that starts the
 - **v0.3.2 (current).** The Linux tpm2-tools hardware root. The key is sealed into a persisted, evictable TPM object, so `hardware-shred` evicting it is a true in-hardware erase, stronger than the on-disk key blob Windows uses. Verified in CI against an emulated TPM.
 - **v0.3.3.** Linux `install` now writes and enables the systemd user service and timer itself, instead of just printing them, matching the one-command setup Windows already had.
 - **v0.3.4 (current).** A `sanitize` command that detects your drive and interface and prints the exact hardware secure-erase command for disposal. Advisory, runs nothing.
-- **Next.** The macOS Secure Enclave root (needs a signed Swift helper and Apple hardware), fscrypt as a "protected folder", and a desktop GUI.
+- **Planned.** I'd like to add a desktop app and an fscrypt protected folder. Secure Enclave support on macOS needs a signed Swift helper and Apple hardware.
 
 Design notes and rationale are in [PLAN.md](PLAN.md). Safety posture is in [SAFETY.md](SAFETY.md).
 
 ## Ground rules
-Your own data only. Safe by default. Claims scoped to what the drive can do. No telemetry, works offline.
+
+Use Secure Delete only on your own data. The defaults protect against accidental changes,
+and the guarantees depend on the drive. It works offline and sends no telemetry.
 
 ---
 Built by LxveAce, part of [LxveLabs](https://lxvelabs.com). Questions or ideas: [Discord](https://discord.gg/lxvelabs), or open an issue.

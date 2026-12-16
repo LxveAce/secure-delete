@@ -1,6 +1,6 @@
 # Safety
 
-This tool destroys data on purpose. It's built to be careful about it. Here's how it behaves and where its guarantees stop.
+Secure Delete can permanently destroy data. Check the limits for your drive and vault before you use it.
 
 ## Current behavior (v0.3, Rust)
 - Dry-run by default. `overwrite` does nothing without `--execute` and a matching `--confirm`, and it refuses symlinks and anything that isn't a regular file.
@@ -11,9 +11,12 @@ This tool destroys data on purpose. It's built to be careful about it. Here's ho
   - macOS Secure Enclave is designed but not built.
 
   A tampered header can't quietly downgrade a TPM vault to software, because the master seal binds the root descriptor as AEAD associated data. A one-time recovery code is minted by default (skip it with `--i-understand-total-loss`) and survives TPM loss. Guard that code like the data itself: the code, the vault folder, and the passphrase together reopen the vault.
-- A TPM vault is tied to one machine. A TPM clear, firmware reset, or hardware swap makes it unopenable except through the recovery code, so copying the vault folder is not a backup. `vault-status` reports the real state (reachable, key gone, or TPM unreachable) and never prints a bare "unrecoverable".
+- A TPM vault is tied to one machine. A copy of the vault folder alone won't let you recover the files.
+  If you clear the TPM, reset the firmware or replace the hardware, you'll need the recovery code.
+  `vault-status` reports whether the key is reachable, the key is gone or the TPM is unreachable.
+  It never labels the vault "unrecoverable" without qualification.
 - Keys are held in zeroized buffers and never hit the disk in the clear. Crypto is RustCrypto (AES-256-GCM, Argon2id, HKDF-SHA256). One thing the tool does not claim to scrub: while a file is open, its plaintext and the unsealed master key sit in RAM, which the OS can page out to the pagefile or hiberfil. For a high-value vault, encrypt the pagefile (`fsutil behavior set encryptpagingfile 1`) and turn off hibernation. The shred guarantee only covers data that was never decrypted into RAM on this machine.
-- Your own or authorized data only. No telemetry, works offline.
+- Use it only on data you own or have permission to erase. It works offline and sends no telemetry.
 
 ## Design rules retained from v0.1 (Python, `v0.1.0`)
 - Destruction is real but gated. Per-file overwrite and free-space wipe are implemented, but they only run through `engine.execute` / `engine.execute_freespace`, each of which first runs the guard checks (refuse system paths, symlinks, non-files) and an exact-match confirmation (the caller has to supply the resolved target path).

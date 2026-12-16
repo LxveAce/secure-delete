@@ -1,6 +1,6 @@
-//! Hardware-rooted vault tests, driven by an in-process `MockKeyRoot` so they run on CI with no TPM.
-//! They exercise the logic the red-team flagged: no silent software fallback, AAD/downgrade rejection,
-//! the shred vs hardware-shred split, and recovery-kit round-trips.
+//! MockKeyRoot lets CI check that the vault rejects silent software fallback and AAD
+//! downgrades. It also covers key rotation and recovery without a physical TPM.
+//! The separate Windows hardware test uses a real TPM.
 use secure_delete::keyroot::MockKeyRoot;
 use secure_delete::vault::RootReport;
 use secure_delete::Vault;
@@ -22,7 +22,7 @@ const PW: &[u8] = b"correct horse battery";
 
 #[test]
 fn software_header_stays_byte_identical() {
-    // A software vault must NOT gain any of the new header keys — old tools + old vaults keep working.
+    // Older tools expect software vaults to omit the hardware fields.
     let tmp = scratch("soft");
     let vdir = tmp.join("vault");
     Vault::new(&vdir).init(PW).unwrap();
@@ -192,17 +192,14 @@ fn tpm_recover_reprovisions_on_fresh_hardware() {
     let f = tmp.join("f");
     fs::write(&f, b"payload").unwrap();
     let vdir = tmp.join("vault");
-    // Enroll on "machine 1" (its mock holds the key).
     let code = mock_vault(vdir.clone()).init_tpm(PW, false).unwrap().recovery_code.unwrap();
 
-    // "Machine 2": a brand-new empty mock -> the vault's original key is absent.
+    // A fresh mock represents another machine without the original key.
     let vnew = mock_vault(vdir.clone());
     assert!(vnew.list(PW).is_err(), "without the original TPM the vault can't open");
 
-    // Recover: re-provision a fresh hardware key from the recovery code + passphrase.
     let rep = vnew.recover(&code, PW, false).unwrap();
     assert!(rep.recovery_code.is_some(), "recovery re-mints a kit");
-    // Now the same vnew (its mock now holds the new key) opens and can take files.
     let id = vnew.add(PW, &f).unwrap();
     let out = vnew.open(PW, &id, &tmp.join("o")).unwrap();
     assert_eq!(fs::read(&out).unwrap(), b"payload");
