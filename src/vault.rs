@@ -1,4 +1,4 @@
-//! The crypto-erase vault — the SSD solve.
+//! Per-file encryption and the limits of cryptographic erase on SSDs.
 //!
 //! Files are encrypted on INGEST (plaintext never lands on flash as a normal file). Each file gets its
 //! own random data key (DEK); DEKs live only inside a per-file `meta` blob that is itself encrypted under

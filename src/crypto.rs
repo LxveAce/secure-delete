@@ -1,4 +1,4 @@
-//! Vetted crypto primitives (RustCrypto): Argon2id KDF + AES-256-GCM AEAD.
+//! Cryptography from RustCrypto: Argon2id KDF and AES-256-GCM AEAD.
 //! Key material is held in `Zeroizing` so it is wiped from memory on drop.
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},

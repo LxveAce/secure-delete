@@ -1,8 +1,8 @@
-//! Secure Delete — honest secure deletion + a per-file crypto-erase vault.
+//! Secure deletion and a per-file crypto-erase vault.
 //!
-//! On an SSD you can't reliably erase the bytes (the FTL relocates writes), so the vault makes data
-//! gone by destroying the KEY instead: encrypt each file with its own key on ingest; "shred" = destroy
-//! that key and re-key the vault. See [`vault`] for the construction and its honest boundaries.
+//! An SSD can redirect a write and leave the original bytes in flash.
+//! The vault encrypts each file with its own key. Its guarantees depend on
+//! whether copies of the key survive. See [`vault`] for the limits.
 pub mod crypto;
 pub mod detect;
 pub mod freespace;
