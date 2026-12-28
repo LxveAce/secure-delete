@@ -9,7 +9,7 @@
 //! is refused unless explicitly allowed. Disk-space figures are read by shelling out (no native FFI), which
 //! keeps the build toolchain-light.
 use crate::crypto::random_bytes;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -144,6 +144,31 @@ pub fn clean_free_space(
     fill_free_space(dir, margin_bytes, max_bytes, system, space, |p| fs::remove_dir_all(p))
 }
 
+/// Anything at the fill folder's path but a plain folder was not put there by this tool, and writing through a
+/// link would land on whatever it points at.
+fn refuse_link_or_file(fill_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(fill_dir) {
+        Ok(found) if !found.is_dir() => bail!(
+            "{} is a link or a file, not a folder. Nothing was written; remove it and run again.",
+            fill_dir.display()
+        ),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!("could not check {}: {e}", fill_dir.display()),
+        _ => Ok(()),
+    }
+}
+
+/// Make the fill folder, for this user only. Fails if anything is already there, a link included.
+#[cfg(unix)]
+fn make_fill_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn make_fill_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
+}
+
 /// Remove the fill folder. One that stays keeps its space taken, so that is an error.
 fn remove_fill(fill_dir: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
     match remove(fill_dir) {
@@ -164,28 +189,31 @@ fn fill_free_space(
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<CleanReport> {
     let fill_dir = dir.join(FILL_DIR);
+    refuse_link_or_file(&fill_dir)?;
     // An interrupted run leaves its fill behind. It has to go before the free space is measured.
     remove_fill(&fill_dir, &remove)?;
     let (free, total) = space(dir)?;
     let (free, margin, budget) = budget_for(free, total, margin_bytes, max_bytes, system);
-    fs::create_dir_all(&fill_dir)?;
-    let fill = fill_dir.join("fill.bin");
-    let mut written: u64 = 0;
     let buf = vec_random(STEP)?;
-    let res = (|| -> Result<()> {
-        let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&fill)?;
-        while written < budget {
-            let n = ((budget - written) as usize).min(STEP);
-            f.write_all(&buf[..n])?;
-            written += n as u64;
-        }
-        f.flush()?;
-        let _ = f.sync_all();
-        Ok(())
-    })();
+    make_fill_dir(&fill_dir)
+        .map_err(|e| anyhow!("could not make {}: {e}. Nothing was written.", fill_dir.display()))?;
+    let res = write_fill(&fill_dir.join("fill.bin"), &buf, budget);
     remove_fill(&fill_dir, &remove)?; // deleting the fill TRIMs those blocks on an SSD
-    res?;
-    Ok(CleanReport { written_bytes: written, free_before: free, margin })
+    Ok(CleanReport { written_bytes: res?, free_before: free, margin })
+}
+
+/// Write `budget` bytes into a new file at `fill`, over and over from `block`. Never opens what is already there.
+fn write_fill(fill: &Path, block: &[u8], budget: u64) -> Result<u64> {
+    let mut f = OpenOptions::new().write(true).create_new(true).open(fill)?;
+    let mut written: u64 = 0;
+    while written < budget {
+        let n = (budget - written).min(block.len() as u64) as usize;
+        f.write_all(&block[..n])?;
+        written += n as u64;
+    }
+    f.flush()?;
+    let _ = f.sync_all();
+    Ok(written)
 }
 
 /// SSD-appropriate clean: issue TRIM/discard for the volume's unused space — removes deleted data from
@@ -312,6 +340,115 @@ mod tests {
         let got = fill_free_space(&dir, None, Some(0), false, roomy, remove);
         let err = got.err().expect("a fill that stays must not count as a clean").to_string();
         assert!(err.contains("could not remove") && err.contains(FILL_DIR), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder to clean and, outside it, a folder holding someone else's `fill.bin`.
+    fn planted(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = scratch(tag);
+        let cleaned = root.join("cleaned");
+        let theirs = root.join("theirs");
+        fs::create_dir_all(&cleaned).unwrap();
+        fs::create_dir_all(&theirs).unwrap();
+        fs::write(theirs.join("fill.bin"), b"their data").unwrap();
+        (root, cleaned, theirs)
+    }
+
+    /// A link to a folder: a symlink, or on Windows a junction, which needs no special rights.
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+            assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    fn clean(dir: &Path, space: impl Fn(&Path) -> Result<(u64, u64)>) -> Result<CleanReport> {
+        fill_free_space(dir, None, Some(0), false, space, |p| fs::remove_dir_all(p))
+    }
+
+    #[test]
+    fn a_linked_fill_folder_is_refused() {
+        let (root, cleaned, theirs) = planted("linked");
+        link_folder(&theirs, &cleaned.join(FILL_DIR));
+        let err = clean(&cleaned, roomy).err().expect("a linked fill folder must be refused").to_string();
+        assert!(err.contains("not a folder"), "{err}");
+        assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
+        assert!(fs::symlink_metadata(cleaned.join(FILL_DIR)).is_ok(), "the link is left for its owner to look at");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_where_the_fill_folder_goes_is_refused() {
+        let (root, cleaned, _) = planted("file");
+        fs::write(cleaned.join(FILL_DIR), b"their data").unwrap();
+        let err = clean(&cleaned, roomy).err().expect("a file there must be refused").to_string();
+        assert!(err.contains("not a folder"), "{err}");
+        assert_eq!(fs::read(cleaned.join(FILL_DIR)).unwrap(), b"their data");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_planted_before_the_fill_folder_is_made_is_not_followed() {
+        let (root, cleaned, theirs) = planted("raced");
+        // The free space is read between removing a leftover and making the folder, so this lands in that gap.
+        let space = |p: &Path| {
+            link_folder(&theirs, &cleaned.join(FILL_DIR));
+            roomy(p)
+        };
+        let got = clean(&cleaned, space);
+        assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
+        assert!(got.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_fill_is_never_opened_over_an_existing_file() {
+        let (root, cleaned, theirs) = planted("hard-link");
+        let fill = cleaned.join("fill.bin");
+        fs::hard_link(theirs.join("fill.bin"), &fill).unwrap();
+        let got = write_fill(&fill, &[0; 16], 16);
+        assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
+        assert!(got.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_fill_is_never_opened_through_a_symlink() {
+        let (root, cleaned, theirs) = planted("symlink");
+        let fill = cleaned.join("fill.bin");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(theirs.join("fill.bin"), &fill);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(theirs.join("fill.bin"), &fill);
+        match made {
+            // Windows lets only some accounts make a file symlink.
+            Err(e) => eprintln!("skipped: this account cannot make a file symlink ({e})"),
+            Ok(()) => {
+                let got = write_fill(&fill, &[0; 16], 16);
+                assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
+                assert!(got.is_err());
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fill_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let mode = std::cell::Cell::new(0);
+        let remove = |p: &Path| {
+            if let Ok(found) = fs::metadata(p) {
+                mode.set(found.permissions().mode() & 0o777);
+            }
+            fs::remove_dir_all(p)
+        };
+        fill_free_space(&dir, None, Some(0), false, roomy, remove).unwrap();
+        assert_eq!(mode.get(), 0o700);
         let _ = fs::remove_dir_all(&dir);
     }
 }
