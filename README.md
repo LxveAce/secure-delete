@@ -33,6 +33,8 @@ Once enabled, **quiet mode** cleans free space on a schedule. You delete files a
 
 On an HDD, the cleaner leaves a safety margin of 1 GiB or 10% of the volume, whichever is larger. Deleted data can remain in that untouched space. If free space is at or below the margin, the cleaner overwrites nothing. On an SSD, it requests TRIM. That does not verify physical erasure.
 
+On Windows, quiet mode cannot trim an SSD in the background because it lacks the administrator rights required for TRIM.
+
 **Vault mode** encrypts each file with its own key. Cryptographic erase (NIST SP 800-88r2) depends on whether a usable copy of that key survives. An SSD can retain an older wrapped key even after the vault changes keys. Someone who recovers that copy and knows the passphrase may be able to read the file. A TPM adds protection, but the guarantee depends on the platform.
 
 ## What it can and can't guarantee
