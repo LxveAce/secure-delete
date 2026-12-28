@@ -2,6 +2,7 @@
 //! On an SSD, a file overwrite can leave the original data in flash.
 //! That makes the volume's encryption status relevant even after deletion.
 use crate::detect::{probe, Media};
+use crate::freespace::MAC_SSD_SKIP;
 use std::path::Path;
 use std::process::Command;
 
@@ -105,7 +106,21 @@ fn detect_fde(path: &Path) -> Option<Fde> {
 
 #[cfg(not(windows))]
 fn detect_trim() -> String {
+    if cfg!(target_os = "macos") {
+        return "unknown".into();
+    }
     "see `lsblk -D` / mount discard / fstrim".into()
+}
+
+/// What `clean` does on this drive. On a Mac it never trims, and a drive macOS can't name is overwritten.
+fn clean_advice(media: Media, mac: bool) -> String {
+    match media {
+        Media::Hdd if mac => "macOS says this drive is not solid state, so `clean` overwrites free space. It doesn't reach blocks that APFS snapshots keep.".into(),
+        Media::Ssd if mac => format!("On this SSD `clean` writes nothing, because {MAC_SSD_SKIP}. The encryption above is what makes the residue safe."),
+        Media::Unknown if mac => "macOS didn't say whether this is an SSD, so `clean` overwrites free space. If it is one, that wears it and can miss deleted data in the flash.".into(),
+        Media::Hdd => "HDD: overwriting works here — `clean` and `overwrite` reliably destroy the bytes.".into(),
+        Media::Ssd | Media::Unknown => "On SSD, `clean` issues TRIM (removes data from the host read path) rather than a wear-inducing overwrite. TRIM is not a physically-verifiable erase — the encryption above is what makes the residue safe.".into(),
+    }
 }
 
 pub fn status(path: &Path) -> VolStatus {
@@ -115,9 +130,7 @@ pub fn status(path: &Path) -> VolStatus {
     let mut advice = vec![];
 
     match p.media {
-        Media::Hdd => {
-            advice.push("HDD: overwriting works here — `clean` and `overwrite` reliably destroy the bytes.".into());
-        }
+        Media::Hdd => advice.push(clean_advice(p.media, cfg!(target_os = "macos"))),
         Media::Ssd | Media::Unknown => {
             match &fde {
                 Some(f) if f.protection_on && f.scope != "used-space-only" => {
@@ -138,9 +151,33 @@ pub fn status(path: &Path) -> VolStatus {
             if trim == "disabled" {
                 advice.push("⚠ TRIM is disabled — deleted data lingers on the drive longer. Enable it (Windows: `fsutil behavior set DisableDeleteNotify 0`).".into());
             }
-            advice.push("On SSD, `clean` issues TRIM (removes data from the host read path) rather than a wear-inducing overwrite. TRIM is not a physically-verifiable erase — the encryption above is what makes the residue safe.".into());
+            advice.push(clean_advice(p.media, cfg!(target_os = "macos")));
         }
     }
 
     VolStatus { media: p.media, filesystem: p.filesystem, fde, trim, advice }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_a_mac_status_never_says_clean_trims() {
+        for (media, does) in [
+            (Media::Ssd, "writes nothing"),
+            (Media::Unknown, "overwrites free space"),
+            (Media::Hdd, "overwrites free space"),
+        ] {
+            let advice = clean_advice(media, true);
+            assert!(!advice.contains("issues TRIM") && advice.contains(does), "{}: {advice}", media.as_str());
+        }
+        assert!(clean_advice(Media::Hdd, true).contains("snapshots"));
+    }
+
+    #[test]
+    fn elsewhere_the_advice_is_unchanged() {
+        assert!(clean_advice(Media::Ssd, false).starts_with("On SSD, `clean` issues TRIM"));
+        assert!(clean_advice(Media::Hdd, false).starts_with("HDD: overwriting works here"));
+    }
 }

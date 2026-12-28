@@ -2,6 +2,7 @@
 //! are tested on any system.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use crate::detect::Media;
 use anyhow::Result;
 use std::path::Path;
 
@@ -34,10 +35,15 @@ pub fn space(path: &Path, run: impl Fn(&str, &[&str]) -> String) -> Result<(u64,
         .ok_or_else(|| anyhow::anyhow!("could not read disk free space for {}", path.display()))
 }
 
+/// The device node in a `df` name. A snapshot mount is named `name@/dev/disk3s5`.
+fn device_node(source: &str) -> Option<&str> {
+    source.rsplit('@').next().filter(|node| node.starts_with("/dev/disk"))
+}
+
 /// The number of the disk behind a `df` name: `/dev/disk3s5` is on disk 3. The volumes of an APFS container are
-/// slices of one disk and share its free space. A snapshot mount is named `name@/dev/disk3s5`.
+/// slices of one disk and share its free space.
 fn disk_of(source: &str) -> Option<&str> {
-    let unit = source.rsplit('@').next()?.strip_prefix("/dev/disk")?;
+    let unit = device_node(source)?.strip_prefix("/dev/disk")?;
     let end = unit.find(|c: char| !c.is_ascii_digit()).unwrap_or(unit.len());
     (end > 0).then(|| &unit[..end])
 }
@@ -62,6 +68,24 @@ pub fn is_system(
     match disk_of(&startup.source) {
         Some(disk) => disk_of(&here.source) == Some(disk),
         None => true,
+    }
+}
+
+/// Whether macOS says the drive behind `path` is solid state. `diskutil info` takes a device node rather than a
+/// folder, so `df` names the node first. Anything but a plain yes or no is Unknown. diskutil is run by its full
+/// path because cron's PATH has no /usr/sbin, and not finding it would read as Unknown.
+pub fn media(path: &Path, run: impl Fn(&str, &[&str]) -> String) -> Media {
+    let Some(mount) = mount_of(path, &run) else {
+        return Media::Unknown;
+    };
+    let Some(node) = device_node(&mount.source) else {
+        return Media::Unknown;
+    };
+    let info = run("/usr/sbin/diskutil", &["info", node]);
+    match info.lines().find_map(|line| line.trim().strip_prefix("Solid State:")).map(str::trim) {
+        Some("Yes") => Media::Ssd,
+        Some("No") => Media::Hdd,
+        _ => Media::Unknown,
     }
 }
 
@@ -148,6 +172,49 @@ mod tests {
         assert!(!system("/Volumes/Spare/old"));
         assert!(!system("/Volumes/Tenth/old"));
         assert!(!system("/Volumes/share/old"));
+    }
+
+    /// `df` for the volumes above, and `diskutil info` answering with `solid` for the node it is asked about.
+    fn diskutil(solid: &'static str) -> impl Fn(&str, &[&str]) -> String {
+        move |cmd, args| {
+            if cmd == "df" {
+                return df(cmd, args);
+            }
+            assert_eq!(cmd, "/usr/sbin/diskutil", "cron's PATH has no /usr/sbin");
+            assert_eq!(args[0], "info");
+            assert_eq!(args[1], "/dev/disk3s5", "diskutil takes the device node, not a folder");
+            format!(
+                "   Device Identifier:         disk3s5\n   Device Node:               /dev/disk3s5\n\
+                 \x20  Protocol:                  Apple Fabric\n{solid}   Hardware AES Support:      Yes\n"
+            )
+        }
+    }
+
+    #[test]
+    fn diskutil_says_whether_a_drive_is_solid_state() {
+        for (line, want) in [
+            ("   Solid State:               Yes\n", Media::Ssd),
+            ("   Solid State:               No\n", Media::Hdd),
+            ("   Solid State:               Info not available\n", Media::Unknown),
+            ("", Media::Unknown),
+        ] {
+            for path in ["/Users/me/old", "/Volumes/Backup/old"] {
+                assert_eq!(media(Path::new(path), diskutil(line)), want, "{path} {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drive_that_cannot_be_asked_about_is_unknown() {
+        let no_diskutil = |cmd: &str, args: &[&str]| if cmd == "df" { df(cmd, args) } else { String::new() };
+        assert_eq!(media(Path::new("/Users/me/old"), no_diskutil), Media::Unknown);
+        // A share has no device node, so diskutil is not asked.
+        let share = |cmd: &str, args: &[&str]| {
+            assert_eq!(cmd, "df");
+            df(cmd, args)
+        };
+        assert_eq!(media(Path::new("/Volumes/share/old"), share), Media::Unknown);
+        assert_eq!(media(Path::new("/gone"), share), Media::Unknown);
     }
 
     #[test]

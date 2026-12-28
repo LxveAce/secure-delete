@@ -64,7 +64,12 @@ pub fn probe(path: &Path) -> Probe {
     Probe { media, filesystem: fs }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn probe(path: &Path) -> Probe {
+    Probe { media: crate::macos::media(path, run), filesystem: String::new() }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn probe(path: &Path) -> Probe {
     let target = path.to_string_lossy();
     let src = run("findmnt", &["-no", "SOURCE", "--target", &target]);

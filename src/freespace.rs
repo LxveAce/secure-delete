@@ -9,6 +9,7 @@
 //! is refused unless explicitly allowed. Disk-space figures are read by shelling out (no native FFI), which
 //! keeps the build toolchain-light.
 use crate::crypto::random_bytes;
+use crate::detect::Media;
 use anyhow::{anyhow, bail, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -258,17 +259,40 @@ pub fn trim_free_space(dir: &Path) -> Result<String> {
     }
 }
 
-/// Clean a volume the RIGHT way for its media: TRIM on SSD (no wear), overwrite-fill on HDD/unknown.
+/// Why `clean` leaves a solid state drive alone on macOS.
+pub const MAC_SSD_SKIP: &str =
+    "an overwrite can't reliably reach the flash and wears the drive, and this tool can't request TRIM on macOS";
+
+/// Clean a volume the RIGHT way for its media: TRIM on SSD (no wear), overwrite-fill on HDD/unknown. On macOS
+/// there is no TRIM to request, so an SSD is left alone.
 pub fn clean_volume(dir: &Path, max_bytes: Option<u64>, allow_system: bool) -> Result<String> {
-    match crate::detect::probe(dir).media {
-        crate::detect::Media::Ssd => {
-            let msg = trim_free_space(dir)?;
+    clean_media(
+        crate::detect::probe(dir).media,
+        cfg!(target_os = "macos"),
+        || trim_free_space(dir),
+        || clean_free_space(dir, None, max_bytes, allow_system),
+    )
+}
+
+fn clean_media(
+    media: Media,
+    mac: bool,
+    trim: impl FnOnce() -> Result<String>,
+    overwrite: impl FnOnce() -> Result<CleanReport>,
+) -> Result<String> {
+    match media {
+        Media::Ssd if mac => bail!(
+            "SSD: nothing was written, because {MAC_SSD_SKIP}. Full-disk encryption (FileVault) is what protects \
+             deleted data there."
+        ),
+        Media::Ssd => {
+            let msg = trim()?;
             Ok(format!(
                 "SSD — {msg}. (TRIM removes it from the host read path; physical erase is deferred to the controller and is not host-verifiable — full-disk encryption is what protects the residue.)"
             ))
         }
         m => {
-            let r = clean_free_space(dir, None, max_bytes, allow_system)?;
+            let r = overwrite()?;
             Ok(format!(
                 "{}: wrote ~{} MiB of random fill then removed it (kept {} MiB margin).",
                 m.as_str(),
@@ -433,6 +457,31 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn filled() -> Result<CleanReport> {
+        Ok(CleanReport { written_bytes: 5 << 20, free_before: 60 * GIB, margin: 10 * GIB })
+    }
+
+    #[test]
+    fn a_mac_ssd_is_left_alone() {
+        let got = clean_media(Media::Ssd, true, || panic!("no TRIM to request"), || panic!("no overwrite"));
+        let why = got.expect_err("nothing was cleaned, so this is not a success").to_string();
+        assert!(why.contains("nothing was written") && why.contains("TRIM"), "{why}");
+    }
+
+    #[test]
+    fn an_ssd_elsewhere_is_trimmed_and_not_overwritten() {
+        let got = clean_media(Media::Ssd, false, || Ok("issued".into()), || panic!("no overwrite")).unwrap();
+        assert!(got.starts_with("SSD — issued."), "{got}");
+    }
+
+    #[test]
+    fn a_drive_not_known_to_be_solid_state_is_overwritten() {
+        for (media, mac) in [(Media::Hdd, true), (Media::Unknown, true), (Media::Hdd, false), (Media::Unknown, false)] {
+            let got = clean_media(media, mac, || panic!("no TRIM"), filled).unwrap();
+            assert!(got.contains("wrote ~5 MiB"), "{got}");
+        }
     }
 
     #[cfg(unix)]

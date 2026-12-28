@@ -313,7 +313,11 @@ fn main() -> Result<()> {
             let maxb = max.map(|g| (g * GIB) as u64);
             if !execute {
                 println!("PLAN (dry-run): clean free space on {} [{}]", dir.display(), media.as_str());
-                if media == secure_delete::detect::Media::Ssd {
+                let left_alone = cfg!(target_os = "macos") && media == secure_delete::detect::Media::Ssd;
+                if left_alone {
+                    println!("  SSD -> --execute writes nothing, because {}.", secure_delete::freespace::MAC_SSD_SKIP);
+                    println!("  On SSD, full-disk encryption is what protects the residue.");
+                } else if media == secure_delete::detect::Media::Ssd {
                     println!("  SSD -> will issue TRIM (removes deleted data from the host read path; no overwrite, no wear).");
                     println!("  On SSD, full-disk encryption is what protects the residue — check `secure-delete status {}`.", dir.display());
                 } else {
@@ -332,7 +336,9 @@ fn main() -> Result<()> {
                         Err(_) => {}
                     }
                 }
-                println!("  to run: --execute");
+                if !left_alone {
+                    println!("  to run: --execute");
+                }
             } else {
                 let msg = secure_delete::freespace::clean_volume(&dir, maxb, allow_system_volume)?;
                 println!("cleaned: {msg}");
