@@ -158,7 +158,7 @@ fn refuse_link_or_file(fill_dir: &Path) -> Result<()> {
     }
 }
 
-/// Make the fill folder, for this user only. Fails if anything is already there, a link included.
+/// Make the fill folder with mode 0700. Fails if anything is already there, a link included.
 #[cfg(unix)]
 fn make_fill_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;

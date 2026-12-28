@@ -11,7 +11,7 @@ fn run(cmd: &str, args: &[&str]) -> String {
 }
 
 #[test]
-fn every_volume_of_the_startup_container_is_the_startup_disk() {
+fn other_volumes_of_the_startup_container_are_the_startup_disk() {
     // Besides / and Data, macOS mounts more volumes from the same container. These two are among them.
     let found: Vec<&Path> =
         ["/System/Volumes/VM", "/System/Volumes/Preboot"].iter().map(Path::new).filter(|p| p.is_dir()).collect();

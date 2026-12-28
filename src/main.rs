@@ -331,7 +331,7 @@ fn main() -> Result<()> {
                     }
                     let left = dir.join(secure_delete::freespace::FILL_DIR);
                     match std::fs::symlink_metadata(&left) {
-                        Ok(found) if found.is_dir() => println!("  NOTE: an interrupted run left {}. --execute removes it first and then writes more than shown.", left.display()),
+                        Ok(found) if found.is_dir() => println!("  NOTE: an earlier run left {}. --execute removes it first, so it can write more than shown.", left.display()),
                         Ok(_) => println!("  NOTE: {} is a link or a file. --execute stops until it is removed.", left.display()),
                         Err(_) => {}
                     }
