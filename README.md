@@ -39,7 +39,7 @@ macOS works differently, and this has not been run on a Mac:
 
 - The tool can't tell an SSD from a hard drive there. `clean` overwrites free space on both, which wears an SSD, and it requests no TRIM.
 - `status` and `detect` report the drive type as unknown. `status` also says it found no encryption, even when FileVault is on.
-- A folder on the startup disk's system or Data volume needs `--allow-system-volume`.
+- A folder on any volume in the startup disk's APFS container needs `--allow-system-volume`.
 - APFS snapshots keep old blocks, and the clean doesn't reach them.
 - `install` doesn't schedule anything. `service` repeats the clean while it runs. Every pass writes all the free space above the margin, so on a Mac with an SSD, set a long `--interval` or run `clean` only when you need it.
 

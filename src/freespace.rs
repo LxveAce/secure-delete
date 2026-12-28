@@ -72,40 +72,9 @@ fn space(path: &Path) -> Result<(u64, u64)> {
     Ok((avail, total))
 }
 
-/// Free and total bytes from `df -k -P`: name, total, used, available, capacity, in 1024-byte blocks. A name
-/// can hold spaces, so the figures are found by the `%` that follows them. Available goes below zero on a
-/// volume filled past its reserve.
-#[cfg(any(target_os = "macos", test))]
-fn parse_bsd_df(out: &str) -> Option<(u64, u64)> {
-    let row: Vec<&str> = out.lines().nth(1)?.split_whitespace().collect();
-    let figures = row.windows(4).find(|w| {
-        w[0].parse::<u64>().is_ok() && w[1].parse::<u64>().is_ok() && w[2].parse::<i64>().is_ok() && w[3].ends_with('%')
-    })?;
-    let total = figures[0].parse::<u64>().ok()?.checked_mul(1024)?;
-    let avail = (figures[2].parse::<i64>().ok()?.max(0) as u64).checked_mul(1024)?;
-    (total > 0).then_some((avail, total))
-}
-
-/// macOS ships BSD `df`, which has neither `-B` nor `--output`.
-#[cfg(any(target_os = "macos", test))]
-fn space_mac(path: &Path, run: impl Fn(&str, &[&str]) -> String) -> Result<(u64, u64)> {
-    let out = run("df", &["-k", "-P", &path.to_string_lossy()]);
-    parse_bsd_df(&out).ok_or_else(|| anyhow::anyhow!("could not read disk free space for {}", path.display()))
-}
-
 #[cfg(target_os = "macos")]
 fn space(path: &Path) -> Result<(u64, u64)> {
-    space_mac(path, run)
-}
-
-/// Since Catalina, `/` is a read-only system volume and user files sit on a Data volume that shares its space,
-/// so either one counts. Conservative: unknown -> true.
-#[cfg(any(target_os = "macos", test))]
-fn is_system_mac(path: &Path, dev_of: impl Fn(&Path) -> Option<u64>) -> bool {
-    let (Some(dev), Some(root)) = (dev_of(path), dev_of(Path::new("/"))) else {
-        return true;
-    };
-    dev == root || dev_of(Path::new("/System/Volumes/Data")) == Some(dev)
+    crate::macos::space(path, run)
 }
 
 /// True if `path` lives on the OS/boot volume. Conservative: unknown -> true.
@@ -124,7 +93,7 @@ pub fn is_system_volume(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt;
-        is_system_mac(path, |p| fs::metadata(p).ok().map(|m| m.dev()))
+        crate::macos::is_system(path, |p| fs::metadata(p).ok().map(|m| m.dev()), run)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -296,98 +265,6 @@ fn vec_random(n: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Stands in for the BSD `df` that macOS ships. It takes `-k` and `-P`; given any other option it prints
-    /// usage on stderr and leaves stdout empty.
-    fn bsd_df(table: &'static str) -> impl Fn(&str, &[&str]) -> String {
-        move |cmd, args| {
-            assert_eq!(cmd, "df");
-            let (flags, paths): (Vec<&str>, Vec<&str>) = args.iter().copied().partition(|a| a.starts_with('-'));
-            let known = flags.iter().all(|f| f[1..].chars().all(|c| c == 'k' || c == 'P'));
-            let posix_kib = flags.iter().any(|f| f.contains('k')) && flags.iter().any(|f| f.contains('P'));
-            assert_eq!(paths.len(), 1, "one path: {args:?}");
-            if known && posix_kib {
-                table.to_string()
-            } else {
-                String::new()
-            }
-        }
-    }
-
-    fn mac_space(table: &'static str) -> Result<(u64, u64)> {
-        space_mac(Path::new("/Volumes/Spare/old"), bsd_df(table))
-    }
-
-    #[test]
-    fn mac_free_space_is_read_from_bsd_df() {
-        let got = mac_space(
-            "Filesystem   1024-blocks      Used Available Capacity  Mounted on\n\
-             /dev/disk3s5   482797652 301234567 159876543    66%    /System/Volumes/Data\n",
-        )
-        .unwrap();
-        assert_eq!(got, (159_876_543 * 1024, 482_797_652 * 1024));
-    }
-
-    #[test]
-    fn mac_free_space_survives_spaces_in_names_and_inode_columns() {
-        let got = mac_space(
-            "Filesystem          1024-blocks Used Available Capacity iused ifree %iused  Mounted on\n\
-             //me@server/My Share       4000 1000      3000    25%      12    34    26%   /Volumes/My Share\n",
-        )
-        .unwrap();
-        assert_eq!(got, (3000 * 1024, 4000 * 1024));
-    }
-
-    #[test]
-    fn mac_free_space_below_zero_counts_as_none() {
-        let got = mac_space(
-            "Filesystem 1024-blocks Used Available Capacity  Mounted on\n\
-             /dev/disk2s1      1000 1000       -50   106%    /Volumes/Spare\n",
-        )
-        .unwrap();
-        assert_eq!(got, (0, 1000 * 1024));
-    }
-
-    #[test]
-    fn mac_free_space_that_cannot_be_read_is_an_error() {
-        for table in [
-            "",
-            "Filesystem 1024-blocks Used Available Capacity  Mounted on\n",
-            "Filesystem 1024-blocks Used Available Capacity  Mounted on\n/dev/disk2s1 0 0 0 100% /Volumes/Spare\n",
-            "Filesystem 1024-blocks Used Available Capacity  Mounted on\n/dev/disk2s1 lots of text\n",
-        ] {
-            let err = mac_space(table).unwrap_err().to_string();
-            assert!(err.contains("could not read disk free space"), "{table:?} -> {err}");
-        }
-    }
-
-    fn mac_volumes(path: &Path) -> Option<u64> {
-        match path.to_str()? {
-            "/" => Some(1),
-            "/System/Volumes/Data" | "/Users/me/old" => Some(2),
-            "/Volumes/Spare/old" => Some(3),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn mac_data_volume_counts_as_the_system_volume() {
-        assert!(is_system_mac(Path::new("/"), mac_volumes));
-        assert!(is_system_mac(Path::new("/Users/me/old"), mac_volumes));
-        assert!(!is_system_mac(Path::new("/Volumes/Spare/old"), mac_volumes));
-        assert!(is_system_mac(Path::new("/gone"), mac_volumes));
-    }
-
-    #[test]
-    fn mac_without_a_data_volume_compares_with_the_root() {
-        let old = |p: &Path| match p.to_str()? {
-            "/" | "/Users/me/old" => Some(1),
-            "/Volumes/Spare/old" => Some(3),
-            _ => None,
-        };
-        assert!(is_system_mac(Path::new("/Users/me/old"), old));
-        assert!(!is_system_mac(Path::new("/Volumes/Spare/old"), old));
-    }
 
     /// An empty folder for one test. These tests fake the free space and cap the fill at nothing.
     fn scratch(tag: &str) -> std::path::PathBuf {

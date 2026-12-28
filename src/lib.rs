@@ -8,6 +8,7 @@ pub mod detect;
 pub mod freespace;
 pub mod install;
 pub mod keyroot;
+mod macos;
 pub mod overwrite;
 pub mod sanitize;
 pub mod status;
