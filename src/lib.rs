@@ -5,8 +5,8 @@
 //! whether copies of the key survive. See [`vault`] for the limits.
 pub mod crypto;
 pub mod detect;
+mod fill;
 pub mod freespace;
-mod held;
 pub mod install;
 pub mod keyroot;
 mod macos;

@@ -10,7 +10,7 @@
 //! keeps the build toolchain-light.
 use crate::crypto::random_bytes;
 use crate::detect::Media;
-use crate::held::{Folder, FILL_FILE};
+use crate::fill::{Fill, FILL_DIR};
 use anyhow::{anyhow, bail, Result};
 use std::fs::{self, File};
 use std::io::Write;
@@ -19,8 +19,6 @@ use std::process::Command;
 
 const GIB: u64 = 1 << 30;
 const STEP: usize = 64 * 1024 * 1024; // 64 MiB per write
-/// The folder a clean writes its fill into, at the top of the folder being cleaned.
-pub const FILL_DIR: &str = ".secure-delete-clean-tmp";
 
 pub struct CleanReport {
     pub written_bytes: u64,
@@ -143,108 +141,50 @@ pub fn clean_free_space(
              (a large safety margin is still kept)."
         );
     }
-    fill_free_space(dir, margin_bytes, max_bytes, system, space, |_| {})
+    fill_free_space(dir, margin_bytes, max_bytes, system, space, File::sync_all, |_| {})
 }
 
-/// What a clean finds where its fill folder goes. `Ok(None)`: nothing. `Ok(Some(has_fill))`: the folder an
-/// earlier run left, which a clean removes. Anything else is an error that says why a clean stops there.
-pub fn leftover(dir: &Path) -> Result<Option<bool>> {
-    let fill_dir = dir.join(FILL_DIR);
-    match fs::symlink_metadata(&fill_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => bail!("could not check {}: {e}", fill_dir.display()),
-        Ok(found) if !found.is_dir() => bail!(
-            "{} is a link or a file, not a folder. Nothing was written; remove it and run again.",
-            fill_dir.display()
-        ),
-        Ok(_) => {}
+/// What a clean finds in its fill folder and leaves there, as a sentence for the person. It only looks.
+pub fn left_behind(dir: &Path) -> Option<String> {
+    let folder = dir.join(FILL_DIR);
+    if !fs::symlink_metadata(&folder).ok()?.is_dir() {
+        // Only Windows still makes its fill in that folder.
+        return cfg!(windows)
+            .then(|| format!("{} is a link or a file. clean stops there until you remove it.", folder.display()));
     }
-    let unreadable = |e: std::io::Error| anyhow!("could not look inside {}: {e}", fill_dir.display());
-    let mut has_fill = false;
-    for entry in fs::read_dir(&fill_dir).map_err(unreadable)? {
-        let entry = entry.map_err(unreadable)?;
-        if entry.file_name() != FILL_FILE || !entry.file_type().map_err(unreadable)?.is_file() {
-            bail!(
-                "{} holds {:?}, which a clean did not put there. Nothing was removed or written; move it somewhere \
-                 else and run again.",
-                fill_dir.display(),
-                entry.file_name()
-            );
-        }
-        has_fill = true;
-    }
-    Ok(Some(has_fill))
+    let first = fs::read_dir(&folder).ok()?.next()?.ok()?.file_name();
+    Some(format!(
+        "{} holds {first:?}. clean leaves it there, because it can't tell who made it. If no clean is running and \
+         you didn't put it there, delete it to get the space back.",
+        folder.display()
+    ))
 }
 
-/// Remove the fill folder an earlier run left: its fill file, then the folder if that emptied it.
-fn clear_leftover(dir: &Path) -> Result<()> {
-    if leftover(dir)?.is_none() {
-        return Ok(());
-    }
-    let fill_dir = dir.join(FILL_DIR);
-    let folder = Folder::hold(&fill_dir)
-        .map_err(|e| anyhow!("could not open {}: {e}. Nothing was written.", fill_dir.display()))?;
-    leftover(dir)?; // again now that it is held, so that what was checked is what gets removed
-    folder.remove_leftover().map_err(|e| {
-        let fill = fill_dir.join(FILL_FILE);
-        anyhow!("could not remove {}: {e}. Delete it by hand to get the space back.", fill.display())
-    })?;
-    folder.remove().map_err(|e| anyhow!("could not remove {}: {e}. Nothing was written.", fill_dir.display()))
-}
-
-/// Make the fill folder with mode 0700. Fails if anything is already there, a link included.
-#[cfg(unix)]
-fn make_fill_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(path)
-}
-
-#[cfg(not(unix))]
-fn make_fill_dir(path: &Path) -> std::io::Result<()> {
-    fs::create_dir(path)
-}
-
-/// The clean itself, after the system volume check. `during` lets a test act while the fill folder is in use.
+/// The clean itself, after the system volume check. `sync` puts the fill on the disk, and `during` lets a test
+/// act while the fill is there.
 fn fill_free_space(
     dir: &Path,
     margin_bytes: Option<u64>,
     max_bytes: Option<u64>,
     system: bool,
     space: impl Fn(&Path) -> Result<(u64, u64)>,
+    sync: impl Fn(&File) -> std::io::Result<()>,
     during: impl FnOnce(&Path),
 ) -> Result<CleanReport> {
-    // An interrupted run can leave its fill behind. It has to go before the free space is measured.
-    clear_leftover(dir)?;
     let (free, total) = space(dir)?;
     let (free, margin, budget) = budget_for(free, total, margin_bytes, max_bytes, system);
     let buf = vec_random(STEP)?;
-    let fill_dir = dir.join(FILL_DIR);
-    make_fill_dir(&fill_dir)
-        .map_err(|e| anyhow!("could not make {}: {e}. Nothing was written.", fill_dir.display()))?;
-    let folder = Folder::hold(&fill_dir)
-        .map_err(|e| anyhow!("could not open {}: {e}. Nothing was written.", fill_dir.display()))?;
-    let mut fill = match folder.create_fill() {
-        Ok(fill) => fill,
-        Err(e) => {
-            let _ = folder.remove(); // goes only if it is empty
-            bail!("could not make a fill file in {}: {e}. Nothing was written.", fill_dir.display());
-        }
-    };
-    let res = write_fill(&mut fill, &buf, budget);
-    during(&fill_dir);
-    // Deleting the fill TRIMs those blocks on an SSD.
-    folder.remove_fill(fill).map_err(|e| {
-        let fill = fill_dir.join(FILL_FILE);
-        anyhow!("could not remove {}: {e}. Delete it by hand to get the space back.", fill.display())
-    })?;
-    folder.remove().map_err(|e| {
-        anyhow!("{} was left in place: {e}. Look at what is in it before you delete it.", fill_dir.display())
-    })?;
+    let mut fill = Fill::create(dir)
+        .map_err(|e| anyhow!("could not make a fill in {}: {e}. Nothing was written.", dir.display()))?;
+    let res = write_fill(&mut fill.file, &buf, budget, sync);
+    during(dir);
+    fill.finish()?; // deleting the fill TRIMs those blocks on an SSD
     Ok(CleanReport { written_bytes: res?, free_before: free, margin })
 }
 
-/// Write `budget` bytes into the fill, over and over from `block`.
-fn write_fill(f: &mut File, block: &[u8], budget: u64) -> Result<u64> {
+/// Write `budget` bytes into the fill, over and over from `block`, and wait for them to reach the disk. What is
+/// still only in memory when the fill goes away may never be written over anything.
+fn write_fill(f: &mut File, block: &[u8], budget: u64, sync: impl Fn(&File) -> std::io::Result<()>) -> Result<u64> {
     let mut written: u64 = 0;
     while written < budget {
         let n = (budget - written).min(block.len() as u64) as usize;
@@ -252,7 +192,9 @@ fn write_fill(f: &mut File, block: &[u8], budget: u64) -> Result<u64> {
         written += n as u64;
     }
     f.flush()?;
-    let _ = f.sync_all();
+    sync(f).map_err(|e| {
+        anyhow!("could not flush the fill to the disk: {e}. The free space may not have been overwritten.")
+    })?;
     Ok(written)
 }
 
@@ -305,12 +247,22 @@ pub const MAC_SSD_SKIP: &str =
 /// Clean a volume the RIGHT way for its media: TRIM on SSD (no wear), overwrite-fill on HDD/unknown. On macOS
 /// there is no TRIM to request, so an SSD is left alone.
 pub fn clean_volume(dir: &Path, max_bytes: Option<u64>, allow_system: bool) -> Result<String> {
-    clean_media(
+    let done = clean_media(
         crate::detect::probe(dir).media,
         cfg!(target_os = "macos"),
         || trim_free_space(dir),
         || clean_free_space(dir, None, max_bytes, allow_system),
-    )
+    );
+    told(done, left_behind(dir))
+}
+
+/// Add what was found and left to what a clean reports, whether or not it worked.
+fn told(done: Result<String>, note: Option<String>) -> Result<String> {
+    let Some(note) = note else { return done };
+    match done {
+        Ok(said) => Ok(format!("{said}\nNOTE: {note}")),
+        Err(why) => Err(anyhow!("{why:#}\nNOTE: {note}")),
+    }
 }
 
 fn clean_media(
@@ -357,7 +309,7 @@ fn vec_random(n: usize) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// An empty folder for one test. These tests fake the free space and cap the fill at nothing.
+    /// An empty folder for one test. These tests fake the free space and keep the fill tiny.
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("sdfill-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -367,118 +319,6 @@ mod tests {
 
     fn roomy(_: &Path) -> Result<(u64, u64)> {
         Ok((60 * GIB, 100 * GIB))
-    }
-
-    #[test]
-    fn a_leftover_fill_is_removed_before_free_space_is_measured() {
-        let dir = scratch("leftover");
-        let left = dir.join(FILL_DIR);
-        fs::create_dir_all(&left).unwrap();
-        fs::write(left.join("fill.bin"), b"left by Ctrl-C").unwrap();
-        let space = |p: &Path| if left.exists() { Ok((GIB, 100 * GIB)) } else { roomy(p) };
-        let report = clean(&dir, space).unwrap();
-        assert_eq!(report.free_before, 60 * GIB);
-        assert!(!left.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_empty_leftover_folder_is_no_obstacle() {
-        let dir = scratch("empty-leftover");
-        fs::create_dir_all(dir.join(FILL_DIR)).unwrap();
-        clean(&dir, roomy).unwrap();
-        assert!(!dir.join(FILL_DIR).exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn leftover_says_what_a_clean_will_find() {
-        let dir = scratch("finds");
-        let folder = dir.join(FILL_DIR);
-        assert_eq!(leftover(&dir).unwrap(), None);
-        fs::create_dir(&folder).unwrap();
-        assert_eq!(leftover(&dir).unwrap(), Some(false));
-        fs::write(folder.join("fill.bin"), b"left by Ctrl-C").unwrap();
-        assert_eq!(leftover(&dir).unwrap(), Some(true));
-        fs::write(folder.join("notes.txt"), b"keep me").unwrap();
-        let why = leftover(&dir).expect_err("not ours to clear").to_string();
-        assert!(why.contains("notes.txt") && why.contains("did not put there"), "{why}");
-        assert!(folder.join("fill.bin").exists(), "looking removes nothing");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_leftover_fill_that_cannot_be_removed_is_reported() {
-        let dir = scratch("stuck-before");
-        let left = dir.join(FILL_DIR);
-        fs::create_dir_all(&left).unwrap();
-        fs::write(left.join("fill.bin"), b"left by Ctrl-C").unwrap();
-        // Windows: a handle that does not share deletion. Unix: a folder nothing can be removed from.
-        #[cfg(windows)]
-        let _open = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(left.join("fill.bin")).unwrap()
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&left, fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        #[cfg(unix)]
-        if fs::write(left.join("probe"), b"").is_ok() {
-            eprintln!("skipped: this account can write into a read-only folder");
-            let _ = fs::remove_dir_all(&dir);
-            return;
-        }
-        let got = clean_with(&dir, |_| panic!("nothing may be written"));
-        let err = got.err().expect("a fill that stays must not count as a clean").to_string();
-        assert!(err.contains("could not remove") && err.contains("fill.bin"), "{err}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&left, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_new_fill_that_cannot_be_removed_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("stuck-after");
-        let folder = dir.join(FILL_DIR);
-        let mut locked = false;
-        let got = clean_with(&dir, |fill_dir| {
-            fs::set_permissions(fill_dir, fs::Permissions::from_mode(0o500)).unwrap();
-            locked = fs::write(fill_dir.join("probe"), b"").is_err();
-        });
-        if locked {
-            let err = got.err().expect("a fill that stays must not count as a clean").to_string();
-            assert!(err.contains("could not remove") && err.contains("fill.bin"), "{err}");
-            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-        } else {
-            eprintln!("skipped: this account can write into a read-only folder");
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_fill_another_program_still_has_open_is_waited_for() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = scratch("lingering");
-        let mut reader = None;
-        clean_with(&dir, |fill_dir| {
-            let open = std::fs::OpenOptions::new().read(true).share_mode(7).open(fill_dir.join("fill.bin")).unwrap();
-            reader = Some(std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                drop(open);
-            }));
-        })
-        .unwrap();
-        reader.unwrap().join().unwrap();
-        assert!(!dir.join(FILL_DIR).exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A folder to clean and, outside it, a folder holding someone else's `fill.bin`.
@@ -503,27 +343,197 @@ mod tests {
         }
     }
 
+    /// One clean that writes nothing.
     fn clean(dir: &Path, space: impl Fn(&Path) -> Result<(u64, u64)>) -> Result<CleanReport> {
-        fill_free_space(dir, None, Some(0), false, space, |_| {})
+        fill_free_space(dir, None, Some(0), false, space, File::sync_all, |_| {})
+    }
+
+    /// One clean with room to spare and a fill of 4 KiB; `during` runs while the fill is there.
+    fn clean_with(dir: &Path, during: impl FnOnce(&Path)) -> Result<CleanReport> {
+        fill_free_space(dir, None, Some(4096), false, roomy, File::sync_all, during)
+    }
+
+    /// Every file and folder under `dir`, with the bytes of each file.
+    fn tree(dir: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(tree(&path));
+                found.push((path, None));
+            } else {
+                let bytes = fs::read(&path).unwrap_or_default();
+                found.push((path, Some(bytes)));
+            }
+        }
+        found.sort();
+        found
     }
 
     #[test]
-    fn a_linked_fill_folder_is_refused() {
+    fn nothing_found_is_removed() {
+        for (tag, names) in [
+            ("found-leftover", &["fill.bin"][..]),
+            ("found-mixed", &["fill.bin", "notes.txt", "sub/kept.txt"][..]),
+        ] {
+            let dir = scratch(tag);
+            for name in names {
+                let path = dir.join(FILL_DIR).join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"keep me").unwrap();
+            }
+            let before = tree(&dir);
+            let got = clean_with(&dir, |_| {});
+            assert_eq!(tree(&dir), before, "{tag}");
+            got.unwrap();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Poll for up to 30 seconds.
+    fn wait_for(done: impl Fn() -> bool) -> bool {
+        (0..600).any(|_| {
+            done() || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                false
+            }
+        })
+    }
+
+    #[test]
+    fn a_killed_run_leaves_no_fill() {
+        const ROOT: &str = "SECURE_DELETE_KILL_TEST";
+        if let Some(root) = std::env::var_os(ROOT) {
+            // The child process: write a fill, say so, and wait to be killed.
+            let root = std::path::PathBuf::from(root);
+            let _ = clean_with(&root.join("cleaned"), |_| {
+                fs::write(root.join("written"), b"").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            });
+            return;
+        }
+        let root = scratch("killed");
+        let cleaned = root.join("cleaned");
+        fs::create_dir(&cleaned).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "freespace::tests::a_killed_run_leaves_no_fill"])
+            .env(ROOT, &root)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let wrote = wait_for(|| root.join("written").exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(wrote, "the child never wrote its fill");
+        // A virus scanner can hold a killed run's file for a moment.
+        let gone = wait_for(|| tree(&cleaned).iter().all(|(_, bytes)| bytes.is_none()));
+        assert!(gone, "left behind: {:?}", tree(&cleaned).iter().map(|(path, _)| path).collect::<Vec<_>>());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_name_while_writing() {
+        let dir = scratch("nameless");
+        let mut names = None;
+        clean_with(&dir, |_| names = Some(fs::read_dir(&dir).unwrap().count())).unwrap();
+        assert_eq!(names, Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The one file in the fill folder of a run under way.
+    #[cfg(windows)]
+    fn the_fill(dir: &Path) -> std::path::PathBuf {
+        fs::read_dir(dir.join(FILL_DIR)).unwrap().next().expect("a fill").unwrap().path()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_fill_cannot_be_moved_or_removed() {
+        let dir = scratch("pinned");
+        let mut refused = None;
+        clean_with(&dir, |_| {
+            let fill = the_fill(&dir);
+            refused = Some((fs::remove_file(&fill).is_err(), fs::rename(&fill, dir.join("taken")).is_err()));
+        })
+        .unwrap();
+        assert_eq!(refused, Some((true, true)), "(remove, rename)");
+        assert!(!dir.join(FILL_DIR).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fill_another_program_still_has_open_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("lingering");
+        let mut reader = None;
+        clean_with(&dir, |_| {
+            let open = std::fs::OpenOptions::new().read(true).share_mode(7).open(the_fill(&dir)).unwrap();
+            reader = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                drop(open);
+            }));
+        })
+        .unwrap();
+        reader.unwrap().join().unwrap();
+        assert!(!dir.join(FILL_DIR).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fill_that_stays_open_elsewhere_is_reported_and_goes_when_it_is_let_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("held-open");
+        let mut reader = None;
+        let got = clean_with(&dir, |_| {
+            reader = Some(std::fs::OpenOptions::new().read(true).share_mode(7).open(the_fill(&dir)).unwrap());
+        });
+        let err = got.err().expect("the fill is still there").to_string();
+        assert!(err.contains("still open in another program"), "{err}");
+        drop(reader);
+        assert_eq!(fs::read_dir(dir.join(FILL_DIR)).unwrap().count(), 0, "Windows removes it once let go");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_is_put_in_the_fill_folder_during_the_run_is_kept() {
+        let dir = scratch("added");
+        let notes = dir.join(FILL_DIR).join("notes.txt");
+        clean_with(&dir, |_| fs::write(&notes, b"keep me").unwrap()).unwrap();
+        assert_eq!(fs::read(&notes).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(dir.join(FILL_DIR)).unwrap().count(), 1, "the run's own fill is gone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The fill folder is only used on Windows, so only there does something else at its path stop a clean.
+    fn stops_only_on_windows(got: Result<CleanReport>) {
+        if cfg!(windows) {
+            let err = got.err().expect("Windows must refuse").to_string();
+            assert!(err.contains("could not make a fill"), "{err}");
+        } else {
+            got.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_where_the_fill_folder_goes_is_not_followed() {
         let (root, cleaned, theirs) = planted("linked");
         link_folder(&theirs, &cleaned.join(FILL_DIR));
-        let err = clean(&cleaned, roomy).err().expect("a linked fill folder must be refused").to_string();
-        assert!(err.contains("not a folder"), "{err}");
+        stops_only_on_windows(clean(&cleaned, roomy));
         assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1);
         assert!(fs::symlink_metadata(cleaned.join(FILL_DIR)).is_ok(), "the link is left for its owner to look at");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn a_file_where_the_fill_folder_goes_is_refused() {
+    fn a_file_where_the_fill_folder_goes_is_left_alone() {
         let (root, cleaned, _) = planted("file");
         fs::write(cleaned.join(FILL_DIR), b"their data").unwrap();
-        let err = clean(&cleaned, roomy).err().expect("a file there must be refused").to_string();
-        assert!(err.contains("not a folder"), "{err}");
+        stops_only_on_windows(clean(&cleaned, roomy));
         assert_eq!(fs::read(cleaned.join(FILL_DIR)).unwrap(), b"their data");
         let _ = fs::remove_dir_all(&root);
     }
@@ -531,133 +541,50 @@ mod tests {
     #[test]
     fn a_link_planted_before_the_fill_folder_is_made_is_not_followed() {
         let (root, cleaned, theirs) = planted("raced");
-        // The free space is read between removing a leftover and making the folder, so this lands in that gap.
+        // The free space is read before the fill is made, so this lands in between.
         let space = |p: &Path| {
             link_folder(&theirs, &cleaned.join(FILL_DIR));
             roomy(p)
         };
-        let got = clean(&cleaned, space);
+        stops_only_on_windows(clean(&cleaned, space));
         assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
-        assert!(got.is_err());
+        assert_eq!(fs::read_dir(&theirs).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn the_fill_is_never_opened_over_an_existing_file() {
-        let (root, cleaned, theirs) = planted("hard-link");
-        fs::hard_link(theirs.join("fill.bin"), cleaned.join("fill.bin")).unwrap();
-        let got = Folder::hold(&cleaned).unwrap().create_fill();
-        assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
-        assert!(got.is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_fill_is_never_opened_through_a_symlink() {
-        let (root, cleaned, theirs) = planted("symlink");
-        let fill = cleaned.join("fill.bin");
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(theirs.join("fill.bin"), &fill);
-        #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_file(theirs.join("fill.bin"), &fill);
-        match made {
-            // Windows lets only some accounts make a file symlink.
-            Err(e) => eprintln!("skipped: this account cannot make a file symlink ({e})"),
-            Ok(()) => {
-                let got = Folder::hold(&cleaned).unwrap().create_fill();
-                assert_eq!(fs::read(theirs.join("fill.bin")).unwrap(), b"their data");
-                assert!(got.is_err());
-            }
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_link_is_not_held() {
-        let (root, cleaned, theirs) = planted("unheld");
-        link_folder(&theirs, &cleaned.join(FILL_DIR));
-        assert!(Folder::hold(&cleaned.join(FILL_DIR)).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// One clean with room to spare and a fill of 4 KiB; `during` runs while the fill folder is in use.
-    fn clean_with(dir: &Path, during: impl FnOnce(&Path)) -> Result<CleanReport> {
-        fill_free_space(dir, None, Some(4096), false, roomy, during)
-    }
-
-    #[test]
-    fn a_fill_folder_holding_anything_else_is_refused_and_left_whole() {
-        for (tag, names) in [
-            ("other", &["notes.txt"][..]),
-            ("beside", &["fill.bin", "notes.txt"][..]),
-            ("nested", &["fill.bin/notes.txt"][..]),
-        ] {
-            let dir = scratch(tag);
-            let folder = dir.join(FILL_DIR);
-            for name in names {
-                fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
-                fs::write(folder.join(name), b"keep me").unwrap();
-            }
-            let got = clean_with(&dir, |_| {});
-            for name in names {
-                assert_eq!(fs::read(folder.join(name)).ok().as_deref(), Some(&b"keep me"[..]), "{tag}: {name}");
-            }
-            let err = got.err().expect("the folder is not ours to clear").to_string();
-            assert!(err.contains("did not put there"), "{err}");
-            let _ = fs::remove_dir_all(&dir);
-        }
-    }
-
-    /// Move the fill folder aside and put `newcomer` where it was, as someone else could while a clean runs.
-    /// False if the move was refused.
-    fn swap_in(fill_dir: &Path, newcomer: &Path) -> bool {
-        if fs::rename(fill_dir, fill_dir.with_extension("aside")).is_err() {
-            return false;
-        }
-        fs::rename(newcomer, fill_dir).unwrap();
-        true
-    }
-
-    #[test]
-    fn a_folder_swapped_in_during_the_run_is_left_alone() {
-        let (root, cleaned, theirs) = planted("swapped");
-        let mut swapped = false;
-        let got = clean_with(&cleaned, |fill_dir| swapped = swap_in(fill_dir, &theirs));
-        let theirs_now = if swapped { cleaned.join(FILL_DIR) } else { theirs };
-        assert_eq!(fs::read(theirs_now.join("fill.bin")).ok().as_deref(), Some(&b"their data"[..]));
-        // Windows refuses to move a folder the clean holds open. Unix allows it, and the clean has to notice.
-        assert_eq!(swapped, cfg!(unix));
-        assert_eq!(got.is_err(), swapped);
-        if swapped {
-            let moved = cleaned.join(FILL_DIR).with_extension("aside");
-            assert_eq!(fs::read_dir(moved).unwrap().count(), 0, "the run still removes its own fill");
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_empty_folder_swapped_in_during_the_run_is_left_alone() {
-        let (root, cleaned, _) = planted("swapped-empty");
-        let newcomer = root.join("newcomer");
-        fs::create_dir_all(&newcomer).unwrap();
-        let mut swapped = false;
-        let got = clean_with(&cleaned, |fill_dir| swapped = swap_in(fill_dir, &newcomer));
-        let newcomer_now = if swapped { cleaned.join(FILL_DIR) } else { newcomer };
-        assert!(newcomer_now.is_dir(), "the folder that was swapped in is gone");
-        assert_eq!(got.is_err(), swapped);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn what_is_put_in_the_fill_folder_during_the_run_is_kept() {
-        let dir = scratch("added");
-        let got = clean_with(&dir, |fill_dir| fs::write(fill_dir.join("notes.txt"), b"keep me").unwrap());
-        let folder = dir.join(FILL_DIR);
-        assert_eq!(fs::read(folder.join("notes.txt")).ok().as_deref(), Some(&b"keep me"[..]));
-        assert!(!folder.join("fill.bin").exists(), "the run still removes its own fill");
-        let err = got.err().expect("a folder that stays must be reported").to_string();
-        assert!(err.contains("left in place") && err.contains(FILL_DIR), "{err}");
+    fn a_fill_that_cannot_be_flushed_is_an_error() {
+        let dir = scratch("unflushed");
+        let sync = |_: &File| Err(std::io::Error::other("the disk said no"));
+        let got = fill_free_space(&dir, None, Some(4096), false, roomy, sync, |_| {});
+        let err = got.err().expect("bytes that may not be on the disk are not a clean").to_string();
+        assert!(err.contains("flush") && err.contains("the disk said no"), "{err}");
+        assert!(tree(&dir).iter().all(|(_, bytes)| bytes.is_none()), "the fill still goes");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_person_is_told() {
+        let dir = scratch("told");
+        assert_eq!(left_behind(&dir), None);
+        fs::create_dir(dir.join(FILL_DIR)).unwrap();
+        assert_eq!(left_behind(&dir), None, "an empty folder holds no space");
+        fs::write(dir.join(FILL_DIR).join("fill.bin"), b"left by an earlier version").unwrap();
+        let note = left_behind(&dir).expect("a leftover is worth a note");
+        assert!(note.contains("\"fill.bin\"") && note.contains(FILL_DIR), "{note}");
+        let done = told(Ok("done".into()), left_behind(&dir)).unwrap();
+        assert_eq!(done, format!("done\nNOTE: {note}"));
+        let failed = told(Err(anyhow!("no")), left_behind(&dir)).unwrap_err().to_string();
+        assert_eq!(failed, format!("no\nNOTE: {note}"));
+        assert_eq!(told(Ok("done".into()), None).unwrap(), "done");
+        assert!(dir.join(FILL_DIR).join("fill.bin").exists(), "looking removes nothing");
+
+        // A file where the folder goes stops a clean on Windows, and nowhere else.
+        let other = scratch("told-file");
+        fs::write(other.join(FILL_DIR), b"theirs").unwrap();
+        assert_eq!(left_behind(&other).is_some(), cfg!(windows));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other);
     }
 
     fn filled() -> Result<CleanReport> {
@@ -683,16 +610,5 @@ mod tests {
             let got = clean_media(media, mac, || panic!("no TRIM"), filled).unwrap();
             assert!(got.contains("wrote ~5 MiB"), "{got}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_fill_folder_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("mode");
-        let mut mode = 0;
-        clean_with(&dir, |fill_dir| mode = fs::metadata(fill_dir).unwrap().permissions().mode() & 0o777).unwrap();
-        assert_eq!(mode, 0o700);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

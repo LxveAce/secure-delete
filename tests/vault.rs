@@ -105,6 +105,6 @@ fn clean_free_space_capped_writes_and_cleans_up() {
     // small cap + allow_system (temp is on the system volume in dev/CI)
     let r = secure_delete::freespace::clean_free_space(&tmp, None, Some(4 * 1024 * 1024), true).unwrap();
     assert!(r.written_bytes <= 4 * 1024 * 1024); // never exceeds the cap
-    assert!(!tmp.join(".secure-delete-clean-tmp").exists()); // fill removed
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "the fill and its folder are gone");
     let _ = fs::remove_dir_all(&tmp);
 }
