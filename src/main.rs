@@ -325,6 +325,10 @@ fn main() -> Result<()> {
                     if secure_delete::freespace::is_system_volume(&dir) {
                         println!("  NOTE: this is the SYSTEM volume — add --allow-system-volume");
                     }
+                    let left = dir.join(secure_delete::freespace::FILL_DIR);
+                    if left.exists() {
+                        println!("  NOTE: an interrupted run left {}. --execute removes it first and then writes more than shown.", left.display());
+                    }
                 }
                 println!("  to run: --execute");
             } else {

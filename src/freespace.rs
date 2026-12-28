@@ -17,6 +17,8 @@ use std::process::Command;
 
 const GIB: u64 = 1 << 30;
 const STEP: usize = 64 * 1024 * 1024; // 64 MiB per write
+/// The folder a clean writes its fill into, at the top of the folder being cleaned.
+pub const FILL_DIR: &str = ".secure-delete-clean-tmp";
 
 pub struct CleanReport {
     pub written_bytes: u64,
@@ -140,13 +142,17 @@ pub fn plan(dir: &Path, margin_bytes: Option<u64>, max_bytes: Option<u64>) -> Re
         bail!("not a directory: {}", dir.display());
     }
     let (free, total) = space(dir)?;
+    Ok(budget_for(free, total, margin_bytes, max_bytes, is_system_volume(dir)))
+}
+
+fn budget_for(free: u64, total: u64, margin_bytes: Option<u64>, max_bytes: Option<u64>, system: bool) -> (u64, u64, u64) {
     let dyn_margin = (total / 10).max(GIB);
-    let margin = margin_bytes.map(|m| m.max(if is_system_volume(dir) { dyn_margin } else { 0 })).unwrap_or(dyn_margin);
+    let margin = margin_bytes.map(|m| m.max(if system { dyn_margin } else { 0 })).unwrap_or(dyn_margin);
     let mut budget = free.saturating_sub(margin);
     if let Some(m) = max_bytes {
         budget = budget.min(m);
     }
-    Ok((free, margin, budget))
+    (free, margin, budget)
 }
 
 /// Wipe unallocated space on `dir`'s volume by filling it (leaving a margin) then removing the fill.
@@ -159,18 +165,40 @@ pub fn clean_free_space(
     if !dir.is_dir() {
         bail!("not a directory: {}", dir.display());
     }
-    if is_system_volume(dir) && !allow_system {
+    let system = is_system_volume(dir);
+    if system && !allow_system {
         bail!(
             "refusing to clean free space on the SYSTEM/boot volume — pass --allow-system-volume to proceed \
              (a large safety margin is still kept)."
         );
     }
-    let (free, margin, budget) = plan(dir, margin_bytes, max_bytes)?;
+    fill_free_space(dir, margin_bytes, max_bytes, system, space, |p| fs::remove_dir_all(p))
+}
 
-    let fill_dir = dir.join(".secure-delete-clean-tmp");
-    if fill_dir.exists() {
-        let _ = fs::remove_dir_all(&fill_dir);
+/// Remove the fill folder. One that stays keeps its space taken, so that is an error.
+fn remove_fill(fill_dir: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    match remove(fill_dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            bail!("could not remove {}: {e}. Delete it by hand to get the space back.", fill_dir.display())
+        }
+        _ => Ok(()),
     }
+}
+
+/// The clean itself, after the system volume check.
+fn fill_free_space(
+    dir: &Path,
+    margin_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    system: bool,
+    space: impl Fn(&Path) -> Result<(u64, u64)>,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<CleanReport> {
+    let fill_dir = dir.join(FILL_DIR);
+    // An interrupted run leaves its fill behind. It has to go before the free space is measured.
+    remove_fill(&fill_dir, &remove)?;
+    let (free, total) = space(dir)?;
+    let (free, margin, budget) = budget_for(free, total, margin_bytes, max_bytes, system);
     fs::create_dir_all(&fill_dir)?;
     let fill = fill_dir.join("fill.bin");
     let mut written: u64 = 0;
@@ -186,7 +214,7 @@ pub fn clean_free_space(
         let _ = f.sync_all();
         Ok(())
     })();
-    let _ = fs::remove_dir_all(&fill_dir); // deleting the fill TRIMs those blocks on an SSD
+    remove_fill(&fill_dir, &remove)?; // deleting the fill TRIMs those blocks on an SSD
     res?;
     Ok(CleanReport { written_bytes: written, free_before: free, margin })
 }
@@ -359,5 +387,54 @@ mod tests {
         };
         assert!(is_system_mac(Path::new("/Users/me/old"), old));
         assert!(!is_system_mac(Path::new("/Volumes/Spare/old"), old));
+    }
+
+    /// An empty folder for one test. These tests fake the free space and cap the fill at nothing.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sdfill-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn roomy(_: &Path) -> Result<(u64, u64)> {
+        Ok((60 * GIB, 100 * GIB))
+    }
+
+    fn denied() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    }
+
+    #[test]
+    fn a_leftover_fill_is_removed_before_free_space_is_measured() {
+        let dir = scratch("leftover");
+        let left = dir.join(FILL_DIR);
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("fill.bin"), b"left by Ctrl-C").unwrap();
+        let space = |p: &Path| if left.exists() { Ok((GIB, 100 * GIB)) } else { roomy(p) };
+        let report = fill_free_space(&dir, None, Some(0), false, space, |p| fs::remove_dir_all(p)).unwrap();
+        assert_eq!(report.free_before, 60 * GIB);
+        assert!(!left.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_fill_that_cannot_be_removed_is_reported() {
+        let dir = scratch("stuck-before");
+        fs::create_dir_all(dir.join(FILL_DIR)).unwrap();
+        let got = fill_free_space(&dir, None, Some(0), false, roomy, |_| Err(denied()));
+        let err = got.err().expect("a fill that stays must not count as a clean").to_string();
+        assert!(err.contains("could not remove") && err.contains(FILL_DIR), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_fill_that_cannot_be_removed_is_reported() {
+        let dir = scratch("stuck-after");
+        let remove = |p: &Path| if p.join("fill.bin").exists() { Err(denied()) } else { fs::remove_dir_all(p) };
+        let got = fill_free_space(&dir, None, Some(0), false, roomy, remove);
+        let err = got.err().expect("a fill that stays must not count as a clean").to_string();
+        assert!(err.contains("could not remove") && err.contains(FILL_DIR), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
