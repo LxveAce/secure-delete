@@ -29,7 +29,9 @@ An SSD can put new data in a different cell and leave the original in flash the 
 
 ## Quiet mode and vault mode
 
-**Quiet mode** is the default. You install it once. It does one deep clean of the volume's free space, then runs the clean again in the background on a schedule. You keep deleting files the normal way. A later run overwrites what they left behind (on an HDD) or hands that space back to the drive with TRIM (on an SSD). There are no delete hooks and no kernel driver.
+Once enabled, **quiet mode** cleans free space on a schedule. You delete files as usual. There are no delete hooks and no kernel driver.
+
+On an HDD, the cleaner leaves a safety margin of 1 GiB or 10% of the volume, whichever is larger. Deleted data can remain in that untouched space. If free space is at or below the margin, the cleaner overwrites nothing. On an SSD, it requests TRIM. That does not verify physical erasure.
 
 **Vault mode** encrypts each file with its own key. Cryptographic erase (NIST SP 800-88r2) depends on whether a usable copy of that key survives. An SSD can retain an older wrapped key even after the vault changes keys. Someone who recovers that copy and knows the passphrase may be able to read the file. A TPM adds protection, but the guarantee depends on the platform.
 
@@ -96,14 +98,14 @@ cargo test
 ```
 
 ## Run it in the background
-Set quiet mode up once and forget about it. `install` runs one deep clean and registers the background cleaner to start at login.
+`install` tries to schedule background cleaning and run an initial clean. Use `--no-initial-clean` to skip the first clean. Check the installer output even if it reports success. It can skip the first clean after an error or fail to activate the schedule.
 ```
-secure-delete install C:\ --allow-system-volume     # Windows: per-user, no admin, no window; cleans once now
+secure-delete install C:\ --allow-system-volume     # Windows: per-user, no admin, no window
 secure-delete install /home --interval 21600        # pick the volume and how often (seconds)
 secure-delete install C:\ --dry-run                 # show what it would register, change nothing
 secure-delete uninstall C:\                          # stop it (already-cleaned data can't be brought back)
 ```
-On Windows this adds a per-user login entry under `HKCU\…\Run` that starts the background `service` with no visible window and no admin. On Linux it writes a systemd user service and timer and enables the timer. On a headless box with no user session it still writes the units and prints the two commands to finish by hand.
+On Windows, the installer adds a per-user login entry under `HKCU\…\Run` to start the background `service` without a visible window or admin rights. On Linux, it writes a systemd user service and timer. If it can't enable the timer, for example because there's no systemd user session, it prints two commands to finish setup by hand.
 
 ## Version history and plans
 
@@ -117,7 +119,7 @@ On Windows this adds a per-user login entry under `HKCU\…\Run` that starts the
 - **v0.3.4 (current).** A `sanitize` command that detects your drive and interface and prints the exact hardware secure-erase command for disposal. Advisory, runs nothing.
 - **Planned.** I'd like to add a desktop app and an fscrypt protected folder. Secure Enclave support on macOS needs a signed Swift helper and Apple hardware.
 
-Design notes and rationale are in [PLAN.md](PLAN.md). For the safeguards and the limits, read [SAFETY.md](SAFETY.md).
+For the safeguards and the limits, read [SAFETY.md](SAFETY.md).
 
 ## Ground rules
 

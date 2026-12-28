@@ -1,6 +1,6 @@
 //! Installer tests. The first one only does dry runs, so it never touches the registry or the scheduler.
-//! The Linux-only one writes the unit files for real, under a temporary XDG_CONFIG_HOME, and does call
-//! `systemctl --user`.
+//! On every non-Windows target, the second test writes unit files under a temporary
+//! `XDG_CONFIG_HOME` and tries to run `systemctl --user`.
 use secure_delete::install;
 
 #[test]
