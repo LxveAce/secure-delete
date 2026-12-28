@@ -10,7 +10,7 @@
 //! keeps the build toolchain-light.
 use crate::crypto::random_bytes;
 use crate::detect::Media;
-use crate::fill::{Fill, FILL_DIR};
+use crate::fill::{flush_to_disk, Fill, FILL_DIR};
 use anyhow::{anyhow, bail, Result};
 use std::fs::{self, File};
 use std::io::Write;
@@ -141,7 +141,7 @@ pub fn clean_free_space(
              (a large safety margin is still kept)."
         );
     }
-    fill_free_space(dir, margin_bytes, max_bytes, system, space, File::sync_all, |_| {})
+    fill_free_space(dir, margin_bytes, max_bytes, system, space, flush_to_disk, |_| {})
 }
 
 /// What a clean finds in its fill folder and leaves there, as a sentence for the person. It only looks.
@@ -182,8 +182,8 @@ fn fill_free_space(
     Ok(CleanReport { written_bytes: res?, free_before: free, margin })
 }
 
-/// Write `budget` bytes into the fill, over and over from `block`, and wait for them to reach the disk. What is
-/// still only in memory when the fill goes away may never be written over anything.
+/// Write `budget` bytes into the fill, over and over from `block`, and flush them out. What is still only in
+/// memory when the fill goes away may never be written over anything.
 fn write_fill(f: &mut File, block: &[u8], budget: u64, sync: impl Fn(&File) -> std::io::Result<()>) -> Result<u64> {
     let mut written: u64 = 0;
     while written < budget {
@@ -345,12 +345,12 @@ mod tests {
 
     /// One clean that writes nothing.
     fn clean(dir: &Path, space: impl Fn(&Path) -> Result<(u64, u64)>) -> Result<CleanReport> {
-        fill_free_space(dir, None, Some(0), false, space, File::sync_all, |_| {})
+        fill_free_space(dir, None, Some(0), false, space, flush_to_disk, |_| {})
     }
 
     /// One clean with room to spare and a fill of 4 KiB; `during` runs while the fill is there.
     fn clean_with(dir: &Path, during: impl FnOnce(&Path)) -> Result<CleanReport> {
-        fill_free_space(dir, None, Some(4096), false, roomy, File::sync_all, during)
+        fill_free_space(dir, None, Some(4096), false, roomy, flush_to_disk, during)
     }
 
     /// Every file and folder under `dir`, with the bytes of each file.

@@ -5,6 +5,7 @@
 //! so nothing can move it away. macOS, and Linux filesystems without nameless files, offer neither: there the new
 //! file's name is removed before anything is written to it.
 
+use std::fs::File;
 use std::io;
 
 pub(crate) use os::Fill;
@@ -16,6 +17,34 @@ pub(crate) const FILL_DIR: &str = ".secure-delete-clean-tmp";
 fn new_name() -> io::Result<String> {
     let id = crate::crypto::random_bytes::<16>().map_err(io::Error::other)?;
     Ok(format!(".secure-delete-fill-{:032x}", u128::from_ne_bytes(id)))
+}
+
+/// Flush the fill out of memory. On macOS std asks for F_FULLFSYNC, which not every volume takes.
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_to_disk(f: &File) -> io::Result<()> {
+    or_plain_fsync(f.sync_all(), || os::fsync(f))
+}
+
+/// Flush the fill out of memory.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn flush_to_disk(f: &File) -> io::Result<()> {
+    f.sync_all()
+}
+
+// The errors taken to mean that a volume does not take the request: EINVAL, ENOTTY, ENOTSUP, EOPNOTSUPP.
+#[cfg(any(target_os = "macos", test))]
+const NOT_TAKEN: [i32; 4] = [22, 25, 45, 102];
+#[cfg(target_os = "macos")]
+const _: () = assert!(matches!(NOT_TAKEN, [libc::EINVAL, libc::ENOTTY, libc::ENOTSUP, libc::EOPNOTSUPP]));
+
+/// The full flush's result, or a plain fsync's where the volume does not take the full flush. Any other failure
+/// stands.
+#[cfg(any(target_os = "macos", test))]
+fn or_plain_fsync(full: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match full.as_ref().err().and_then(io::Error::raw_os_error) {
+        Some(number) if NOT_TAKEN.contains(&number) => plain(),
+        _ => full,
+    }
 }
 
 #[cfg(unix)]
@@ -59,6 +88,22 @@ mod os {
             io::Error::new(e.kind(), format!("{} is empty and could not be removed: {e}", path.display()))
         })?;
         Ok(file)
+    }
+
+    /// A plain fsync, which does not ask the drive to write out its cache.
+    #[cfg(target_os = "macos")]
+    pub(super) fn fsync(f: &File) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: the descriptor stays open while `f` is borrowed.
+            if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            let why = io::Error::last_os_error();
+            if why.kind() != io::ErrorKind::Interrupted {
+                return Err(why);
+            }
+        }
     }
 }
 
@@ -198,6 +243,37 @@ mod tests {
         let mut cmd = std::process::Command::new("cmd");
         let made = cmd.args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
         assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+    }
+
+    fn os_error(number: i32) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(number))
+    }
+
+    #[test]
+    fn only_a_flush_the_volume_does_not_take_falls_back_to_fsync() {
+        // macOS numbers: EINVAL, ENOTTY, ENOTSUP, EOPNOTSUPP.
+        for refused in [22, 25, 45, 102] {
+            let mut asked = false;
+            let got = super::or_plain_fsync(os_error(refused), || {
+                asked = true;
+                Ok(())
+            });
+            assert!(got.is_ok() && asked, "errno {refused}: {got:?}");
+        }
+        // EIO, ENOSPC, EBADF, EDQUOT and an error with no number all stand.
+        let unnumbered = Err(std::io::Error::other("no number"));
+        for full in [os_error(5), os_error(28), os_error(9), os_error(69), unnumbered] {
+            let why = full.as_ref().unwrap_err().to_string();
+            let got = super::or_plain_fsync(full, || panic!("{why} is not a reason to fall back"));
+            assert_eq!(got.unwrap_err().to_string(), why);
+        }
+        super::or_plain_fsync(Ok(()), || panic!("the full flush worked")).unwrap();
+    }
+
+    #[test]
+    fn a_fsync_that_fails_too_is_reported() {
+        let got = super::or_plain_fsync(os_error(45), || os_error(5));
+        assert_eq!(got.unwrap_err().raw_os_error(), Some(5));
     }
 
     #[test]
