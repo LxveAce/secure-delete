@@ -35,6 +35,14 @@ On an HDD, the cleaner leaves a safety margin of 1 GiB or 10% of the volume, whi
 
 On Windows, quiet mode cannot trim an SSD in the background because it lacks the administrator rights required for TRIM.
 
+macOS works differently, and this has not been run on a Mac:
+
+- The tool can't tell an SSD from a hard drive there. `clean` overwrites free space on both, which wears an SSD, and it requests no TRIM.
+- `status` and `detect` report the drive type as unknown. `status` also says it found no encryption, even when FileVault is on.
+- A folder on the startup disk's system or Data volume needs `--allow-system-volume`.
+- APFS snapshots keep old blocks, and the clean doesn't reach them.
+- `install` doesn't schedule anything. `service` repeats the clean while it runs. Every pass writes all the free space above the margin, so on a Mac with an SSD, set a long `--interval` or run `clean` only when you need it.
+
 **Vault mode** encrypts each file with its own key. Cryptographic erase (NIST SP 800-88r2) depends on whether a usable copy of that key survives. An SSD can retain an older wrapped key even after the vault changes keys. Someone who recovers that copy and knows the passphrase may be able to read the file. A TPM adds protection, but the guarantee depends on the platform.
 
 ## What it can and can't guarantee
@@ -60,7 +68,7 @@ Default is one pass. Multi-pass Gutmann and DoD schemes are obsolete on modern d
 ## What works today
 
 - **`status`** looks at a volume and tells you whether deleted data there is actually safe: HDD or SSD, whether it's encrypted and how much of it, and whether TRIM is on. On an unencrypted SSD it tells you to turn on full-disk encryption, because overwriting won't save you there. `detect` gives you just the media type and filesystem.
-- **Quiet clean.** `clean` overwrites free space on an HDD and issues TRIM on an SSD. `service` keeps it running on a schedule, and `install` sets the whole thing up in one command (on Windows: per-user, no admin, no visible window).
+- **Quiet clean.** `clean` overwrites free space on an HDD and issues TRIM on an SSD (on macOS it always overwrites). `service` keeps it running on a schedule, and `install` sets the whole thing up in one command (on Windows: per-user, no admin, no visible window).
 - **The vault.** `init`, `add`, `list`, `open`, `shred`, `rekey`. Shred destroys a file's key and re-keys the vault. `rekey` changes the passphrase and re-keys everything, which is the software way to kill any stale key material an SSD left behind.
 - **TPM-backed vault.** `init --tpm` ties the vault to this machine's TPM, so opening it needs both the hardware and the passphrase. `hardware-shred` rotates the TPM key. Windows keeps a wrapped key on disk that only the original TPM can use. After the file is deleted, someone with only a flash image and the passphrase still can't open the vault. This adds protection, but it doesn't guarantee erasure inside the chip. If the TPM ever dies you reopen with a one-time recovery code (`recover`), and `vault-status` tells you whether the hardware key is still there. Works on Windows (Platform Crypto Provider, no admin) and Linux (tpm2-tools, verified in CI against an emulated TPM). macOS Secure Enclave is designed but not built yet.
 - **`overwrite`** wipes a single file in place, real on an HDD and best-effort on an SSD, behind a confirmation gate.
@@ -81,7 +89,7 @@ secure-delete detect ./folder
 # getting rid of the whole drive? print its hardware erase command
 secure-delete sanitize ./folder
 
-# quiet mode: overwrite on HDD, TRIM on SSD
+# quiet mode: overwrite on HDD, TRIM on SSD (macOS: always overwrite)
 secure-delete clean   ./folder                         # dry-run: shows the plan, writes nothing
 secure-delete clean   ./folder --execute               # do it (add --allow-system-volume for C:/ or /)
 secure-delete service ./folder --interval 3600         # clean now, then hourly
@@ -107,7 +115,7 @@ secure-delete install /home --interval 21600        # pick the volume and how of
 secure-delete install C:\ --dry-run                 # show what it would register, change nothing
 secure-delete uninstall C:\                          # stop it (already-cleaned data can't be brought back)
 ```
-On Windows, the installer adds a per-user login entry under `HKCU\…\Run` to start the background `service` without a visible window or admin rights. On Linux, it writes a systemd user service and timer. If it can't enable the timer, for example because there's no systemd user session, it prints two commands to finish setup by hand.
+On Windows, the installer adds a per-user login entry under `HKCU\…\Run` to start the background `service` without a visible window or admin rights. On Linux, it writes a systemd user service and timer. If it can't enable the timer, for example because there's no systemd user session, it prints two commands to finish setup by hand. On macOS it writes those same systemd files and prints those commands, but macOS has no systemd, so nothing is scheduled. The first clean still runs unless you skip it.
 
 ## Version history and plans
 
