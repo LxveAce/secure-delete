@@ -29,20 +29,20 @@ An SSD can put new data in a different cell and leave the original in flash the 
 
 ## Quiet mode and vault mode
 
-**Quiet mode** is the default. You install it once, it runs one deep free-space clean, and then it sits in the background and cleans free space on a schedule. Anything you delete the normal way gets its leftover data overwritten (on an HDD) or handed back to the drive with TRIM (on an SSD) a little later, with no effort from you. No delete hooks, no kernel driver. It just runs.
+**Quiet mode** is the default. You install it once. It does one deep clean of the volume's free space, then runs the clean again in the background on a schedule. You keep deleting files the normal way. A later run overwrites what they left behind (on an HDD) or hands that space back to the drive with TRIM (on an SSD). There are no delete hooks and no kernel driver.
 
 **Vault mode** encrypts each file with its own key. Cryptographic erase (NIST SP 800-88r2) depends on whether a usable copy of that key survives. An SSD can retain an older wrapped key even after the vault changes keys. Someone who recovers that copy and knows the passphrase may be able to read the file. A TPM adds protection, but the guarantee depends on the platform.
 
 ## What it can and can't guarantee
 
-The tool never prints a bare "unrecoverable." What you actually get depends on the drive:
+The tool never just says your wiped data is "unrecoverable." What you actually get depends on the drive:
 
 - **HDD.** Overwrite works. One pass and that file's blocks are gone.
 - **SSD.** Overwriting can't reliably reach the flash, and it wears the drive for nothing, so quiet mode issues TRIM instead. TRIM drops the data from the drive's host-visible read path, but the physical erase happens whenever the controller gets around to it, so it isn't a verified wipe. The thing that actually protects deleted data on an SSD is full-disk encryption, because then the leftover bytes are already ciphertext. Run `secure-delete status` and it tells you whether your drive is encrypted and TRIM is on, and what to turn on if not.
 - **Vault (crypto-erase).** Protection depends on the file entering the vault encrypted and the key staying private. Plaintext copies or keys in swap or hibernation files can defeat it. Windows keeps a wrapped key on disk that only the original TPM can use. After the file is deleted, someone with only a flash image and the passphrase still can't open the vault. This adds protection, but it doesn't guarantee erasure inside the chip. On Linux the key stays in the TPM and eviction takes place inside the chip.
 - **Whole drive.** For disposal, the drive's own hardware secure-erase (NVMe or ATA Sanitize) is the real wipe. Run `secure-delete sanitize <path>` and it works out your drive and interface and prints the exact command, with the caveats. It runs nothing itself; you run the command after reading it.
 
-## Coverage by drive type
+## Drive and filesystem limits
 
 | Storage / FS | File overwrite | What we'll claim | What to use instead |
 |---|---|---|---|
@@ -51,7 +51,7 @@ The tool never prints a bare "unrecoverable." What you actually get depends on t
 | CoW / snapshot FS (btrfs, ZFS, APFS, ReFS) | old blocks pinned by snapshots | "current blocks only" | crypto-erase; delete snapshots first |
 | NTFS resident / compressed / sparse | reallocated on write | (handled) | SDelete-style cluster overwrite + free-MFT fill |
 
-Default is one pass. Multi-pass Gutmann and DoD schemes are obsolete on modern drives; NIST says so, and so does Gutmann. A file wipe also can't reach a handful of side channels, so instead of glossing over them the tool tells you they exist: VSS shadow copies, the pagefile and hiberfil, temp files and thumbnail caches, `$LogFile` and `$UsnJrnl`, filenames left in directory slack, and the SSD's spare and over-provisioned area.
+Default is one pass. Multi-pass Gutmann and DoD schemes are obsolete on modern drives; NIST says so, and so does Gutmann. A file wipe also can't reach some other places your data can end up: VSS shadow copies, the pagefile and hiberfil, temp files and thumbnail caches, `$LogFile` and `$UsnJrnl`, filenames left in directory slack, and the SSD's spare and over-provisioned area. Don't count those as wiped.
 
 ## What works today
 
@@ -96,7 +96,7 @@ cargo test
 ```
 
 ## Run it in the background
-The idea behind quiet mode is that you set it up once and forget about it. `install` runs one deep clean and then registers the background cleaner to start at login.
+Set quiet mode up once and forget about it. `install` runs one deep clean and registers the background cleaner to start at login.
 ```
 secure-delete install C:\ --allow-system-volume     # Windows: per-user, no admin, no window; cleans once now
 secure-delete install /home --interval 21600        # pick the volume and how often (seconds)
@@ -117,7 +117,7 @@ On Windows this adds a per-user login entry under `HKCU\…\Run` that starts the
 - **v0.3.4 (current).** A `sanitize` command that detects your drive and interface and prints the exact hardware secure-erase command for disposal. Advisory, runs nothing.
 - **Planned.** I'd like to add a desktop app and an fscrypt protected folder. Secure Enclave support on macOS needs a signed Swift helper and Apple hardware.
 
-Design notes and rationale are in [PLAN.md](PLAN.md). Safety posture is in [SAFETY.md](SAFETY.md).
+Design notes and rationale are in [PLAN.md](PLAN.md). For the safeguards and the limits, read [SAFETY.md](SAFETY.md).
 
 ## Ground rules
 
@@ -125,4 +125,4 @@ Use Secure Delete only on your own data. The defaults protect against accidental
 and the guarantees depend on the drive. It works offline and sends no telemetry.
 
 ---
-Built by LxveAce, part of [LxveLabs](https://lxvelabs.com). Questions or ideas: [Discord](https://discord.gg/lxvelabs), or open an issue.
+Built by LxveAce, part of [LxveLabs](https://lxvelabs.com). If you have a question or an idea, ask on [Discord](https://discord.gg/lxvelabs) or open an issue.
