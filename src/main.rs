@@ -329,11 +329,13 @@ fn main() -> Result<()> {
                     if secure_delete::freespace::is_system_volume(&dir) {
                         println!("  NOTE: this is the SYSTEM volume — add --allow-system-volume");
                     }
-                    let left = dir.join(secure_delete::freespace::FILL_DIR);
-                    match std::fs::symlink_metadata(&left) {
-                        Ok(found) if found.is_dir() => println!("  NOTE: an earlier run left {}. --execute removes it first, so it can write more than shown.", left.display()),
-                        Ok(_) => println!("  NOTE: {} is a link or a file. --execute stops until it is removed.", left.display()),
-                        Err(_) => {}
+                    match secure_delete::freespace::leftover(&dir) {
+                        Ok(Some(true)) => println!(
+                            "  NOTE: an earlier run left a fill in {}. --execute removes it first, so it can write more than shown.",
+                            dir.join(secure_delete::freespace::FILL_DIR).display()
+                        ),
+                        Ok(_) => {}
+                        Err(e) => println!("  NOTE: --execute will stop: {e}"),
                     }
                 }
                 if !left_alone {

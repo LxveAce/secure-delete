@@ -6,6 +6,7 @@
 pub mod crypto;
 pub mod detect;
 pub mod freespace;
+mod held;
 pub mod install;
 pub mod keyroot;
 mod macos;

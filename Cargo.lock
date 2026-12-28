@@ -334,6 +334,7 @@ dependencies = [
  "clap",
  "getrandom",
  "hkdf",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

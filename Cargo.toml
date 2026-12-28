@@ -20,6 +20,9 @@ serde_json = "1"
 base64 = "0.22"
 anyhow = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lib]
 name = "secure_delete"
 path = "src/lib.rs"
