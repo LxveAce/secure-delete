@@ -38,8 +38,8 @@ These fixes came out of a security review. Tests cover each fix.
 3. Confirm and double-gate. Real execution has to require an explicit target confirmation, default to doing nothing, check the target is what the user meant (not a system or mounted-in-use path), and back up or refuse when it's ambiguous. No silent or automatic destruction.
 4. Lean on proven tools (sdelete, cipher, shred, blkdiscard, hdparm, nvme, cryptsetup) instead of hand-rolling raw disk overwrite; they already handle the resident-file and firmware-sanitize edge cases.
 5. Verify, don't trust. Firmware sanitize commands have known bugs (FAST'11), so check that the erase actually happened rather than assuming it did.
-6. Dead Man's Switch integration is separate and gated. Any change to a destruct path goes through the Operating-Rules irreversibility gate: ready the patch, get owner sign-off, validate on a designated spare board, then commit. Never auto-push.
-7. No PII or secrets in commits. LxveAce identity, human voice.
+6. Keep Dead Man's Switch integration separate and gated. Before committing a change to a destructive operation, get the owner's approval for the patch and validate it on a designated spare board. Never push changes automatically.
+7. Keep personal information and secrets out of commits.
 
-## The self-cleaning uninstaller (design only, for now)
-The overwrite-on-uninstall idea (a detached helper that outlives the app, then erases and removes the app's files including itself) is sketched out in the vault design-log. It isn't implemented here, and the concrete self-deleting helper is an authorization-gated detail. An earlier automated research pass on it tripped a cyber-safeguard, logged in `command-center/SAFEGUARDS-LOG.md` on 2026-07-18.
+## Self-cleaning uninstaller (design only)
+Secure Delete has no self-cleaning uninstaller. The proposed helper would erase the app's files and itself after the app exits. Implementing or running that helper requires explicit authorization.

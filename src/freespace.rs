@@ -168,15 +168,19 @@ pub fn trim_free_space(dir: &Path) -> Result<String> {
         if letter.is_empty() {
             bail!("could not determine the drive letter for {}", dir.display());
         }
-        let script = format!(
-            "Optimize-Volume -DriveLetter {letter} -ReTrim -ErrorAction SilentlyContinue | Out-Null; Write-Output 'ok'"
-        );
-        let out = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", &script]);
-        if out.to_lowercase().contains("ok") {
-            Ok(format!("issued TRIM/Unmap for unused sectors on {letter}: (Optimize-Volume -ReTrim)"))
-        } else {
-            bail!("Optimize-Volume did not confirm — may need Administrator")
+        let script = format!("Optimize-Volume -DriveLetter {letter} -ReTrim -ErrorAction Stop");
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map_err(|e| anyhow::anyhow!("could not run PowerShell for TRIM on {letter}: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.trim().is_empty() {
+                bail!("Optimize-Volume failed on {letter}: {}", out.status);
+            }
+            bail!("Optimize-Volume failed on {letter}: {}", err.trim());
         }
+        Ok(format!("issued TRIM/Unmap for unused sectors on {letter}: (Optimize-Volume -ReTrim)"))
     }
     #[cfg(not(windows))]
     {
